@@ -1,0 +1,1619 @@
+"""Trade Signal Assistant backend.
+
+Receives candles (and optional volume / order-book snapshots) collected by the Chrome extension from any
+trading site, or imported from CSV. Stores them in SQLite, runs multi-timeframe SMC/ICT + indicator analysis,
+sizes positions against the user's account and risk rules, and keeps two journals:
+  * plan journal: every setup the engine proposes, auto-graded win/loss (measures the model)
+  * trader journal: trades the user actually took, with emotions and mistakes (measures the trader)
+No external market-data APIs are used, and nothing here places orders.
+
+Run:  uvicorn app.main:app --reload --port 8000
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import csv
+import io
+import json
+import os
+import threading
+import statistics
+import time
+from dataclasses import asdict
+from datetime import datetime, timezone
+from typing import Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field, model_validator
+
+from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
+from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
+from . import adapt, forward, review, scanner, spreads, validate
+from .guard import GUARD_DEFAULTS, circuit, gap_risk, market_kind, opts_for
+from .analysis import Settings, analyze, backtest, compute_series, score_at
+from .mtf import rel_volume_series
+from .orderbook import metrics as book_metrics
+from .plan import build_plan, evaluate_outcome, journal_stats, replay
+from .risk import EMOTIONS, RULE_DEFAULTS, desk_status, exposure_check, legs, trader_stats
+from .smc import kill_zone
+from . import fundamentals as fa
+from .providers import fetch as provider_fetch, parse_screener_xlsx, provider_status
+from .sizing import ACCOUNT_DEFAULTS, RISK_PRESETS, SPEC_DEFAULTS, account_outlook, position_size
+
+app = FastAPI(title="Trade Signal Assistant", version="2.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1)(:\d+)?|chrome-extension://.*)$",
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("startup")
+def _start_live_feeds():
+    if os.environ.get("TSA_AUTO_UPDATE", "1") != "0":
+        feeds.start(lambda iid: _refresh(iid))
+        orderflow.start_sampler(lambda: [(i, db.get_spec(i)) for i in db.list_instruments()])
+
+
+@app.on_event("shutdown")
+def _stop_live_feeds():
+    feeds.stop()
+    orderflow.stop_sampler()
+
+
+BOOK_MAX_AGE_MS = 120_000
+ANALYSIS_CANDLES = 20_000
+
+
+# ---------- models ----------
+class Candle(BaseModel):
+    t: int
+    o: float
+    h: float
+    l: float
+    c: float
+    v: Optional[float] = None
+
+
+class IngestRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=1000)
+    label: str = Field(max_length=200)
+    host: str = Field(max_length=300)
+    url: Optional[str] = Field(default=None, max_length=2000)
+    candleSec: int = Field(ge=1, le=86400)
+    candles: list[Candle] = Field(default_factory=list, max_length=1000)
+    reset: bool = False
+
+
+class OrderBookRequest(BaseModel):
+    key: str
+    t: Optional[int] = None
+    bids: list[list[float]] = Field(max_length=200)
+    asks: list[list[float]] = Field(max_length=200)
+
+
+class ImportRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=200)
+    csv: str = Field(max_length=20_000_000)
+    candleSec: Optional[int] = Field(default=None, ge=1, le=86400 * 7)
+    instrumentId: Optional[int] = None  # append to an existing instrument instead of creating one
+
+
+class SettingsModel(BaseModel):
+    emaFast: int = Field(9, ge=2, le=200)
+    emaSlow: int = Field(21, ge=3, le=400)
+    rsiPeriod: int = Field(14, ge=2, le=100)
+    rsiLow: float = Field(30, ge=1, le=99)
+    rsiHigh: float = Field(70, ge=1, le=99)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.emaFast >= self.emaSlow:
+            raise ValueError("emaFast must be smaller than emaSlow")
+        if self.rsiLow >= self.rsiHigh:
+            raise ValueError("rsiLow must be smaller than rsiHigh")
+        return self
+
+
+class AccountModel(BaseModel):
+    balance: float = Field(0, ge=0)
+    currency: str = Field("USD", max_length=10)
+    riskAppetite: Literal["conservative", "moderate", "aggressive", "custom"] = "moderate"
+    riskPct: float = Field(1.0, gt=0, le=10)
+    maxDailyLossPct: float = Field(3.0, gt=0, le=50)
+    maxOpenTrades: int = Field(3, ge=1, le=50)
+    minRR: float = Field(2.0, ge=0.5, le=20)
+    monthlyTargetPct: float = Field(5.0, ge=0, le=1000)
+    expectedWinRatePct: float = Field(45, gt=0, lt=100)
+    tradesPerMonth: int = Field(20, ge=1, le=2000)
+    leverage: float = Field(1.0, ge=1, le=500)
+    maxPositionPct: float = Field(100.0, gt=0, le=100)
+    feePct: float = Field(0.05, ge=0, le=5)
+    maxTradesPerDay: int = Field(RULE_DEFAULTS["maxTradesPerDay"], ge=1, le=200)
+    cooldownAfterLosses: int = Field(RULE_DEFAULTS["cooldownAfterLosses"], ge=1, le=20)
+    cooldownMinutes: int = Field(RULE_DEFAULTS["cooldownMinutes"], ge=0, le=1440)
+    maxOpenRiskPct: float = Field(RULE_DEFAULTS["maxOpenRiskPct"], gt=0, le=100)
+    maxCurrencyRiskPct: float = Field(RULE_DEFAULTS["maxCurrencyRiskPct"], gt=0, le=100)
+    revengeMinutes: int = Field(RULE_DEFAULTS["revengeMinutes"], ge=0, le=1440)
+    sizeUpAfterLossX: float = Field(RULE_DEFAULTS["sizeUpAfterLossX"], ge=1, le=10)
+    overtradeCount: int = Field(RULE_DEFAULTS["overtradeCount"], ge=2, le=100)
+    overtradeWindowMin: int = Field(RULE_DEFAULTS["overtradeWindowMin"], ge=5, le=1440)
+    tiltLockMinutes: int = Field(RULE_DEFAULTS["tiltLockMinutes"], ge=0, le=2880)
+    drawdownThrottle1Pct: float = Field(RULE_DEFAULTS["drawdownThrottle1Pct"], gt=0, le=100)
+    drawdownThrottle2Pct: float = Field(RULE_DEFAULTS["drawdownThrottle2Pct"], gt=0, le=100)
+    stopBufferAtr: float = Field(GUARD_DEFAULTS["stopBufferAtr"], ge=0, le=3)
+    spikeGuard: bool = True
+    minTurnoverUsd: float = Field(GUARD_DEFAULTS["minTurnoverUsd"], ge=0)
+    minTurnoverInr: float = Field(GUARD_DEFAULTS["minTurnoverInr"], ge=0)
+    maxSpreadX: float = Field(GUARD_DEFAULTS["maxSpreadX"], ge=1, le=50)
+    forwardTest: bool = True                    # live shadow-trade test of stop/exit variants (no orders)
+    exitStyle: Literal["managed", "target"] = "managed"   # how the plan tells you to exit
+    adaptive: bool = True                       # let live shadow-trade results tune stops, exits and weights
+    newsGate: bool = True                       # block sizing around high-impact releases
+    newsBeforeMin: int = Field(30, ge=0, le=720)
+    newsAfterMin: int = Field(15, ge=0, le=720)
+
+
+class SpecModel(BaseModel):
+    assetClass: Literal["stock", "futures", "options", "forex", "crypto", "index", "other"] = "other"
+    lotSize: float = Field(1.0, gt=0)
+    multiplier: float = Field(1.0, gt=0)
+    minQty: Optional[float] = Field(None, gt=0)
+    feePct: Optional[float] = Field(None, ge=0, le=5)
+    newsCurrencies: Optional[list[str]] = Field(None, max_length=9)  # override auto-detected calendar currencies
+    stopBufferAtr: Optional[float] = Field(None, ge=0, le=3)  # per-instrument stop buffer; account default if empty
+    autoUpdate: bool = True                     # live feed for instruments loaded from a data source
+    feed: Optional[dict] = None                 # {"source", "symbol"} set by /api/history/fetch
+
+
+class SizeRequest(BaseModel):
+    instrumentId: Optional[int] = None
+    direction: Literal["LONG", "SHORT"]
+    entry: float = Field(gt=0)
+    stop: float = Field(gt=0)
+    targets: list[Optional[float]] = Field(default_factory=list, max_length=5)
+    riskPct: Optional[float] = Field(None, gt=0, le=10)
+    # pre-trade psychology / context
+    emotion: Optional[str] = None
+    confidence: Optional[int] = Field(None, ge=1, le=5)
+    newsSoon: bool = False
+    planVerdict: Optional[str] = None
+
+
+class TradeOpen(BaseModel):
+    instrumentId: Optional[int] = None
+    label: str = Field(min_length=1, max_length=200)
+    direction: Literal["LONG", "SHORT"]
+    entry: float = Field(gt=0)
+    stop: float = Field(gt=0)
+    target: Optional[float] = Field(None, gt=0)
+    qty: float = Field(gt=0)
+    planScore: Optional[int] = None
+    planVerdict: Optional[str] = None
+    emotion: str
+    confidence: int = Field(3, ge=1, le=5)
+    followedPlan: bool = True
+    setup: Optional[str] = Field(None, max_length=100)
+    notes: Optional[str] = Field(None, max_length=4000)
+    openedT: Optional[int] = None
+
+
+class TradeClose(BaseModel):
+    exit: float = Field(gt=0)
+    closedT: Optional[int] = None
+    emotionAfter: Optional[str] = None
+    mistakes: list[str] = Field(default_factory=list, max_length=20)
+    lessons: Optional[str] = Field(None, max_length=4000)
+    followedPlan: Optional[bool] = None
+
+
+# ---------- helpers ----------
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def current_settings() -> Settings:
+    return Settings.from_dict(db.get_settings())
+
+
+NEWS_DEFAULTS = {"newsGate": True, "newsBeforeMin": 30, "newsAfterMin": 15, "forwardTest": True, "exitStyle": "managed",
+                 "adaptive": True}
+
+
+def get_account() -> dict:
+    return {**ACCOUNT_DEFAULTS, **RULE_DEFAULTS, **GUARD_DEFAULTS, **NEWS_DEFAULTS, **(db.kv_get("account") or {})}
+
+
+def news_for(inst: dict, acc: Optional[dict] = None) -> dict:
+    acc = acc or get_account()
+    spec = spec_of(inst)
+    return econcal.news_context(f"{inst['key']} {inst['label']} {inst.get('host') or ''}", spec.get("newsCurrencies"),
+                                int(acc["newsBeforeMin"]), int(acc["newsAfterMin"]))
+
+
+def _fmt_event(e: dict) -> str:
+    mins = round((e["t"] - now_ms()) / 60000)
+    when = f"in {mins} min" if mins > 0 else f"{-mins} min ago" if mins < 0 else "now"
+    return f"{e['currency']} {e['title']} ({when})"
+
+
+def _require(instrument_id: int) -> dict:
+    inst = db.get_instrument(instrument_id)
+    if not inst:
+        raise HTTPException(404, "Instrument not found")
+    return inst
+
+
+def spec_of(inst: Optional[dict]) -> dict:
+    return {**SPEC_DEFAULTS, **(db.get_spec(inst) if inst else {})}
+
+
+def latest_book(instrument_id: int) -> Optional[dict]:
+    snaps = db.get_orderbooks(instrument_id, 10)
+    if not snaps or now_ms() - snaps[0]["t"] > BOOK_MAX_AGE_MS:
+        return None
+    m = book_metrics(snaps[0]["bids"], snaps[0]["asks"])
+    if not m:
+        return None
+    recent = [book_metrics(s["bids"], s["asks"]) for s in snaps if now_ms() - s["t"] <= 5 * 60_000]
+    imbs = [x["imbalance"] for x in recent if x]
+    m["avgImbalance"] = sum(imbs) / len(imbs) if imbs else None
+    m["t"] = snaps[0]["t"]
+    m["snapshots"] = len(imbs)
+    return m
+
+
+def base_weights() -> dict:
+    """Weights you set (Lab / API) or the defaults: the starting point the adaptive layer learns from."""
+    w = db.kv_get("weights")
+    return {**validate.W, **(w.get("weights") if w else {})}
+
+
+def current_weights() -> Optional[dict]:
+    if get_account().get("adaptive", True) and (lw := adapt.state().get("weights")):
+        return lw  # learned from live probe trades (see adapt.py)
+    w = db.kv_get("weights")
+    return w.get("weights") if w else None
+
+
+def effective_variant(instrument_id: int, acc: Optional[dict] = None) -> str:
+    """The stop/exit variant in force: the adaptive layer's choice when it has one, else your settings."""
+    acc = acc or get_account()
+    configured = current_variant(instrument_id)
+    if acc.get("adaptive", True):
+        st = (adapt.state().get("instruments") or {}).get(str(instrument_id)) or {}
+        if st.get("configured") == configured and st.get("active"):
+            return st["active"]
+    return configured
+
+
+def inst_text(inst: dict) -> str:
+    return f"{inst['key']} {inst['label']} {inst.get('host') or ''}"
+
+
+# ---------- plan cache: the dashboard polls every 5 s and the feed refreshes every 5 s; the engine only needs to
+# run again when candles, order flow or a setting actually changed.
+_plan_cache: dict[int, tuple[str, float, dict]] = {}
+_plan_lock = threading.Lock()
+PLAN_TTL_S = 30
+
+
+def _plan_key(inst: dict, candles: list[dict], acc: dict, spec: dict, book: Optional[dict], flow: Optional[dict],
+              gopts: dict) -> str:
+    cfg = json.dumps([acc.get("minRR"), acc.get("feePct"), spec, asdict(current_settings()), current_weights(), gopts],
+                     sort_keys=True, default=str)
+    return f"{candles[-1]['t']}|{candles[-1]['c']}|{len(candles)}|{(book or {}).get('t')}|{(flow or {}).get('t')}|{hash(cfg)}"
+
+
+def _normal_spread(inst: dict, spec: dict, book: Optional[dict], flow: Optional[dict], price: float) -> Optional[float]:
+    """Typical spread in price units, rounded so the plan cache isn't invalidated by every tick."""
+    sp = spreads.check(inst, spec, book or (flow or {}).get("book"))
+    pct = (sp or {}).get("normalPct")
+    return float(f"{pct * abs(price) / 100:.2g}") if pct and price else None
+
+
+def core_plan(inst: dict, candles: list[dict], acc: dict) -> dict:
+    spec = spec_of(inst)
+    book = latest_book(inst["id"])
+    flow = orderflow.for_instrument(inst, spec)
+    gopts = opts_for(inst_text(inst), spec, acc,
+                     _normal_spread(inst, spec, book, flow, candles[-1]["c"] if candles else 0))
+    gopts["stopBufferAtr"] = adapt.parse(effective_variant(inst["id"], acc))[0]
+    key = _plan_key(inst, candles, acc, spec, book, flow, gopts)
+    with _plan_lock:
+        hit = _plan_cache.get(inst["id"])
+        if hit and hit[0] == key and time.time() - hit[1] < PLAN_TTL_S:
+            return copy.deepcopy(hit[2])
+    fee = spec.get("feePct")
+    p = build_plan(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), book, flow=flow,
+                   weights=current_weights(), fee_pct=float(fee if fee is not None else acc["feePct"]), guard=gopts)
+    with _plan_lock:
+        _plan_cache[inst["id"]] = (key, time.time(), p)
+    return copy.deepcopy(p)
+
+
+# ---------- evidence: what graded history says about this score band
+EVIDENCE_MIN_OWN, EVIDENCE_MIN_ALL = 20, 30
+_graded: dict = {"t": 0.0, "rows": []}
+BANDS = ((55, 70), (70, 85), (85, 101))
+
+
+def graded_plans() -> list[dict]:
+    if time.time() - _graded["t"] > 60:
+        _graded.update(t=time.time(), rows=[p for p in db.get_plans(limit=5000) if p["status"] != "open"])
+    return _graded["rows"]
+
+
+def evidence(instrument_id: int, score: int) -> Optional[dict]:
+    band = next(((lo, hi) for lo, hi in BANDS if lo <= score < hi), None)
+    if not band:
+        return None
+    name = f"{band[0]}-{min(band[1], 100)}"
+    rows = [p for p in graded_plans() if band[0] <= (p["score"] or 0) < band[1] and p["r"] is not None]
+
+    def summ(rs, source, net):
+        return {"band": name, "source": source, "trades": len(rs), "net": net,
+                "winRatePct": 100 * sum(1 for r in rs if r > 0) / len(rs), "avgR": sum(rs) / len(rs)}
+
+    own = [p["r"] for p in rows if p["instrument_id"] == instrument_id]
+    if len(own) >= EVIDENCE_MIN_OWN:
+        return summ(own, "live plan journal, this instrument", False)
+    if len(rows) >= EVIDENCE_MIN_ALL:
+        return summ([p["r"] for p in rows], "live plan journal, all instruments", False)
+    # Live results only: replayed history is not used as evidence (it can flatter the engine).
+    n = max(len(own), len(rows))
+    return {"band": name, "source": None, "trades": n, "net": False, "winRatePct": None, "avgR": None,
+            "needed": EVIDENCE_MIN_ALL}
+
+
+def apply_judgement(p: dict, inst: dict) -> None:
+    """The engine's checklist is the first opinion. A professional then asks two more questions before acting:
+    has this kind of setup actually paid (evidence), and is anything outside the chart working against it (headwinds)?"""
+    p.setdefault("rawVerdict", p["verdict"])
+    if p["verdict"] not in ("TAKE", "CONSIDER"):
+        return
+    ev = evidence(inst["id"], p["score"])
+    p["evidence"] = ev
+    side = p["direction"]
+    if ev and ev.get("avgR") is not None and ev["avgR"] < 0:
+        p["blockers"].append(f"score band {ev['band']} has averaged {ev['avgR']:+.2f}R over {ev['trades']} graded setups "
+                             f"({ev['source']})")
+        p.update(verdict="NO TRADE", headline=f"{side} setup scores {p['score']}, but setups in this score band have lost money "
+                                              f"({ev['avgR']:+.2f}R over {ev['trades']}). Pass until the evidence improves.")
+        return
+    headwinds = []
+    news = p.get("news") or {}
+    soon = [e for e in news.get("upcoming", []) if e["impact"] == "High" and e["t"] - now_ms() <= 2 * 3_600_000]
+    if soon:
+        headwinds.append(f"{soon[0]['currency']} {soon[0]['title']} within 2 h")
+    headwinds += [w.split(":")[0] for w in (p.get("context") or {}).get("warnings", [])]
+    flow_w = [w for w in p["warnings"] if w.startswith(("Funding", "CVD", "Open interest fell", "Spoofing",
+                                                          "Abnormal wick", "Near a circuit", "Spread"))]
+    headwinds += [w.split(":")[0] for w in flow_w]
+    if (p.get("regime") or {}).get("vol") == "high":
+        headwinds.append("volatility in the top 20%")
+    p["headwinds"] = headwinds
+    if p["verdict"] == "TAKE" and len(headwinds) >= 2:
+        p.update(verdict="CONSIDER", headline=f"{side} setup with high confluence ({p['score']}/100), downgraded: "
+                                              f"{len(headwinds)} headwinds ({'; '.join(headwinds[:3])}). Half size or wait.")
+
+
+def live_market_risks(inst: dict, acc: dict, spec: dict, price: Optional[float] = None) -> dict:
+    """Time- and quote-dependent risks the cached plan can't know: live spread, rollover, the weekend."""
+    book = latest_book(inst["id"])
+    flow = orderflow.for_instrument(inst, spec) if orderflow.enabled() else None
+    sp = spreads.check(inst, spec, book or (flow or {}).get("book"))
+    kind = market_kind(inst_text(inst), spec)
+    t = now_ms()
+    out = {"spread": sp, "kind": kind, "blockers": [], "warnings": []}
+    lim = float(acc.get("maxSpreadX", GUARD_DEFAULTS["maxSpreadX"]))
+    if sp and sp.get("ratio") and sp["ratio"] >= lim:
+        out["blockers"].append(f"spread is {sp['ratio']:.1f}x its normal level ({sp['currentPct']:.3f}% vs "
+                               f"{sp['normalPct']:.3f}%, {sp['source']}): rollover, news or thin liquidity. Wait for it to normalise")
+    elif sp and sp.get("ratio") and sp["ratio"] >= 1.5:
+        out["warnings"].append(f"Spread is {sp['ratio']:.1f}x normal ({sp['source']}). Entries and stops cost more right now.")
+    if kind in ("fx", "other") and (why := spreads.rollover_window(t)):
+        out["warnings"].append(f"Spread risk: {why}. Avoid entering or placing tight stops for a few minutes.")
+    if (why := spreads.weekend_risk(t, kind)):
+        out["warnings"].append(f"{why}. A position held through it faces the Monday gap; close it or size for the gap.")
+    return out
+
+
+def apply_market_guards(p: dict, inst: dict, acc: dict) -> None:
+    risks = live_market_risks(inst, acc, spec_of(inst))
+    p["spread"] = risks["spread"]
+    p["warnings"].extend(risks["warnings"])
+    if risks["blockers"]:
+        p["blockers"].extend(risks["blockers"])
+        if p["verdict"] in ("TAKE", "CONSIDER"):
+            p.update(verdict="NO TRADE", headline=f"{p['direction']} setup ({p['score']}/100) on hold: "
+                                                  + "; ".join(risks["blockers"]) + ".")
+
+
+def make_plan(inst: dict, candles: list[dict]) -> dict:
+    acc = get_account()
+    p = core_plan(inst, candles, acc)
+    news = news_for(inst, acc)
+    p["news"] = news
+    if context.enabled():
+        ctx = context.for_instrument(inst_text(inst), news["currencies"], p["direction"])
+        p["context"] = {k: ctx[k] for k in ("assets", "cot", "riskRegime", "warnings", "cotT")}
+        p["warnings"].extend(ctx["warnings"])
+    p["rawVerdict"] = p["verdict"]
+    apply_market_guards(p, inst, acc)
+    apply_judgement(p, inst)
+    ev = effective_variant(inst["id"], acc)
+    if ev != current_variant(inst["id"]):
+        st = (adapt.state().get("instruments") or {}).get(str(inst["id"])) or {}
+        p["adaptive"] = {"variant": ev, "configured": current_variant(inst["id"]), "reason": st.get("reason"),
+                         "since": st.get("since")}
+    if adapt.parse(ev)[1] == "target" and p.get("direction") and p.get("target") is not None:
+        p["management"] = [m for m in p["management"] if not m.startswith(("Take 50%", "Trail the rest", "Time stop"))]
+        p["management"].insert(2, f"Hold the full position to the target {p['target']:.6g} ({p['rr']:.1f}R). No partials, "
+                                  "no moving the stop to breakeven: the exit style in force is single target.")
+    if news["blackout"]:
+        p["warnings"].insert(0, "High-impact news window: " + "; ".join(_fmt_event(e) for e in news["blackout"][:3])
+                             + ". Stand aside until the release has been digested.")
+    return p
+
+
+def update_plan_journal(inst: dict, candles: list[dict], plan: dict) -> None:
+    """Grade the open engine plan against new candles; log a new plan when there is none open."""
+    op = db.open_plan(inst["id"])
+    if op:
+        res = evaluate_outcome(op["direction"], op["t"], op["stop"], op["target"], op["entry"], candles)
+        if res:
+            db.close_plan(op["id"], res)
+            op = None
+    # Log the engine's own verdict, not the evidence-adjusted one, so a band that was paused keeps being measured.
+    raw = plan.get("rawVerdict", plan["verdict"])
+    if op is None and raw in ("TAKE", "CONSIDER") and plan["t"]:
+        db.add_plan(inst["id"], {**plan, "verdict": raw})
+
+
+def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
+    """Shadow-trade the stop/exit variants on live data (see forward.py). Never raises into the refresh."""
+    acc = get_account()
+    if not forward.enabled() or not acc.get("forwardTest", True):
+        return
+    try:
+        spec = spec_of(inst)
+        gopts = opts_for(inst_text(inst), spec, acc, _normal_spread(inst, spec, latest_book(inst["id"]), None,
+                                                                     candles[-1]["c"]))
+        gopts["stopBufferAtr"] = adapt.parse(effective_variant(inst["id"], acc))[0]
+        fee = spec.get("feePct")
+        fee = float(fee if fee is not None else acc["feePct"])
+        flow = orderflow.for_instrument(inst, spec)
+
+        def plan_for(b: float) -> dict:
+            if abs(b - gopts["stopBufferAtr"]) < 1e-9:
+                return {**p, "verdict": p.get("rawVerdict", p["verdict"])}
+            return build_plan(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), latest_book(inst["id"]),
+                              flow=flow, weights=current_weights(), fee_pct=fee, guard={**gopts, "stopBufferAtr": b})
+
+        # Conditions a trader following any variant would respect: news blackout and a blown-out spread.
+        live_ok = not (p.get("news") or {}).get("blackout") and not any(b.startswith("spread is") for b in p["blockers"])
+        probe = core_plan(inst, candles, acc)  # hard gates only (no score cut-off, no evidence/headwind overrides)
+        res = forward.step(inst, candles, now_ms(), plan_for, fee, live_ok, probe=probe,
+                           probe_buffer=gopts["stopBufferAtr"])
+        if res["closed"]:  # new live evidence: learn from it straight away
+            adapt.update(current_variant, base_weights())
+    except Exception as e:  # the forward test must never break live analysis
+        print(f"forward test error ({inst['label']}): {e}")
+
+
+def current_variant(instrument_id: int) -> str:
+    inst = db.get_instrument(instrument_id)
+    acc = get_account()
+    spec = spec_of(inst) if inst else {}
+    b = spec.get("stopBufferAtr")
+    b = float(b if b is not None else acc.get("stopBufferAtr", GUARD_DEFAULTS["stopBufferAtr"]))
+    b = min(forward.VARIANT_BUFFERS, key=lambda x: abs(x - b))
+    return forward.vkey(b, acc.get("exitStyle", "managed"))
+
+
+def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
+    inst = db.get_instrument(instrument_id)
+    candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    a = analyze(candles[-2000:], current_settings())
+    db.update_latest(instrument_id, a["price"], a["action"], a["score"])
+    if a["action"] != "WAIT" and candles and db.last_signal_action(instrument_id) != a["action"]:
+        db.add_signal(instrument_id, candles[-1]["t"], a)
+    out = {"signal": a, "plan": None}
+    if with_plan and inst and candles:
+        p = make_plan(inst, candles)
+        update_plan_journal(inst, candles, p)
+        run_forward(inst, candles, p)
+        db.update_plan_summary(instrument_id, p)
+        out["plan"] = p
+    return out
+
+
+# ---------- ingest ----------
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+@app.post("/api/ingest")
+def ingest(req: IngestRequest):
+    iid = db.upsert_instrument(req.key, req.label or req.host, req.host, req.url, req.candleSec)
+    if req.reset:
+        db.clear_candles(iid)
+    if req.candles:
+        db.add_candles(iid, [c.model_dump() for c in req.candles])
+    r = _refresh(iid)
+    p = r["plan"]
+    return {
+        "instrumentId": iid,
+        "action": r["signal"]["action"],
+        "score": r["signal"]["score"],
+        "plan": p and {k: p[k] for k in ("verdict", "direction", "score", "headline", "entry", "stop", "target", "rr")},
+    }
+
+
+@app.post("/api/orderbook")
+def ingest_orderbook(req: OrderBookRequest):
+    inst = db.instrument_by_key(req.key)
+    if not inst:
+        raise HTTPException(404, "Unknown instrument key; send candles first")
+    m = book_metrics(req.bids, req.asks)
+    if not m:
+        raise HTTPException(422, "Could not read bids/asks (need price and quantity per row)")
+    db.add_orderbook(inst["id"], req.t or now_ms(), req.bids, req.asks)
+    return {"ok": True, "imbalance": m["imbalance"], "spread": m["spread"]}
+
+
+def parse_csv(text: str) -> list[dict]:
+    sample = text[:5000]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    if len(rows) < 2:
+        raise HTTPException(422, "CSV has no data rows")
+    head = [h.strip().lower() for h in rows[0]]
+
+    def col(*names):
+        for i, h in enumerate(head):
+            if any(h == n or h.startswith(n) for n in names):
+                return i
+        return None
+
+    it = col("time", "timestamp", "datetime", "date")
+    idate, itime = col("date"), None
+    if it is not None and head[it] == "date":
+        itime = next((i for i, h in enumerate(head) if h == "time"), None)
+    io_, ih, il, ic = col("open", "o"), col("high", "h"), col("low", "l"), col("close", "c", "last", "price")
+    iv = col("volume", "vol", "v")
+    if None in (it, io_, ih, il, ic):
+        raise HTTPException(422, f"CSV needs time/date, open, high, low, close columns. Found: {', '.join(head)}")
+
+    def num(x: str) -> float:
+        return float(x.replace(",", "").strip())
+
+    def ts(r) -> int:
+        raw = r[it].strip()
+        if itime is not None:
+            raw = f"{r[idate].strip()} {r[itime].strip()}"
+        try:
+            v = float(raw)
+            return int(v * 1000) if v < 1e11 else int(v)
+        except ValueError:
+            pass
+        d = datetime.fromisoformat(raw.replace("Z", "+00:00").replace("/", "-"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return int(d.timestamp() * 1000)
+
+    out, bad = [], 0
+    for r in rows[1:]:
+        if not r or len(r) < len(head) - 1:
+            continue
+        try:
+            c = {"t": ts(r), "o": num(r[io_]), "h": num(r[ih]), "l": num(r[il]), "c": num(r[ic]),
+                 "v": num(r[iv]) if iv is not None and r[iv].strip() else None}
+            out.append(c)
+        except (ValueError, IndexError):
+            bad += 1
+    if not out:
+        raise HTTPException(422, "No rows could be parsed (check the time format)")
+    out.sort(key=lambda c: c["t"])
+    return out
+
+
+@app.post("/api/import")
+def import_csv(req: ImportRequest):
+    candles = parse_csv(req.csv)
+    if len(candles) > 100_000:
+        raise HTTPException(422, "Max 100,000 rows per import")
+    diffs = [b["t"] - a["t"] for a, b in zip(candles, candles[1:]) if b["t"] > a["t"]]
+    sec = req.candleSec or (int(statistics.median(diffs) / 1000) if diffs else 60)
+    if req.instrumentId:
+        inst = _require(req.instrumentId)
+        if inst["candle_sec"] != sec:
+            raise HTTPException(422, f"CSV interval {sec}s does not match the instrument's {inst['candle_sec']}s candles")
+        iid = inst["id"]
+    else:
+        iid = db.upsert_instrument(f"import:{req.label}|{sec}", req.label, "csv-import", None, sec)
+    db.add_candles(iid, candles)
+    _refresh(iid)
+    return {"instrumentId": iid, "imported": len(candles), "candleSec": sec,
+            "from": candles[0]["t"], "to": candles[-1]["t"]}
+
+
+# ---------- instruments ----------
+@app.get("/api/instruments")
+def instruments():
+    return db.list_instruments()
+
+
+@app.get("/api/instruments/{instrument_id}")
+def instrument_detail(instrument_id: int, limit: int = Query(300, ge=10, le=2000)):
+    inst = _require(instrument_id)
+    s = current_settings()
+    all_candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    candles = all_candles[-2000:]
+    series = compute_series(candles, s)
+    a = analyze(candles, s, series)
+    series["action"] = [score_at(i, series, s)[2] for i in range(len(candles))]
+    series["relVol"] = rel_volume_series(candles)
+    tail = {k: v[-limit:] for k, v in series.items()}
+    plan = make_plan(inst, all_candles) if all_candles else None
+    return {
+        "instrument": {**inst, "spec": spec_of(inst)},
+        "analysis": a,
+        "plan": plan,
+        "orderbook": latest_book(instrument_id),
+        "series": tail,
+        "settings": asdict(s),
+        "totalCandles": len(all_candles),
+        "feed": feeds.status(instrument_id),
+    }
+
+
+@app.put("/api/instruments/{instrument_id}/spec")
+def put_spec(instrument_id: int, body: SpecModel):
+    _require(instrument_id)
+    db.set_spec(instrument_id, body.model_dump())
+    return body.model_dump()
+
+
+class StopBufferBody(BaseModel):
+    stopBufferAtr: Optional[float] = Field(None, ge=0, le=3)
+
+
+@app.put("/api/instruments/{instrument_id}/stop-buffer")
+def put_stop_buffer(instrument_id: int, body: StopBufferBody):
+    """Set (or clear, with null) this instrument's stop buffer, e.g. from a Lab recommendation. Keeps the rest of the spec."""
+    inst = _require(instrument_id)
+    spec = db.get_spec(inst)
+    spec["stopBufferAtr"] = body.stopBufferAtr
+    db.set_spec(instrument_id, spec)
+    return {"stopBufferAtr": body.stopBufferAtr}
+
+
+@app.get("/api/instruments/{instrument_id}/signals")
+def instrument_signals(instrument_id: int, limit: int = Query(100, ge=1, le=1000)):
+    _require(instrument_id)
+    return db.get_signals(instrument_id, limit)
+
+
+@app.get("/api/instruments/{instrument_id}/backtest")
+def instrument_backtest(instrument_id: int, feePct: float = Query(0.0, ge=0, le=5)):
+    _require(instrument_id)
+    return backtest(db.get_candles(instrument_id, 2000), current_settings(), feePct)
+
+
+@app.get("/api/instruments/{instrument_id}/plan-backtest")
+def plan_backtest(instrument_id: int, evals: int = Query(300, ge=20, le=2000),
+                  minVerdict: Literal["TAKE", "CONSIDER"] = "CONSIDER"):
+    inst = _require(instrument_id)
+    candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    if len(candles) < 80:
+        raise HTTPException(422, "Need at least 80 candles to backtest")
+    step = max(1, evals // 300)
+    return replay(candles, inst["candle_sec"], current_settings(), float(get_account()["minRR"]),
+                  evals=evals, step=step, min_verdict=minVerdict, weights=current_weights())
+
+
+@app.delete("/api/instruments/{instrument_id}")
+def remove_instrument(instrument_id: int):
+    if not db.delete_instrument(instrument_id):
+        raise HTTPException(404, "Instrument not found")
+    return {"ok": True}
+
+
+# ---------- settings / account ----------
+@app.get("/api/settings")
+def get_settings():
+    return asdict(current_settings())
+
+
+@app.put("/api/settings")
+def put_settings(body: SettingsModel):
+    db.save_settings(body.model_dump())
+    for inst in db.list_instruments():
+        _refresh(inst["id"], with_plan=False)
+    return asdict(current_settings())
+
+
+@app.get("/api/account")
+def account():
+    return {"account": get_account(), "presets": RISK_PRESETS, "emotions": {k: v[2] for k, v in EMOTIONS.items()}}
+
+
+@app.put("/api/account")
+def put_account(body: AccountModel):
+    prev = get_account()
+    data = body.model_dump()
+    # Manual balance edits keep the peak (so drawdown throttling still applies); reset via /api/account/reset-peak.
+    data["peakBalance"] = max(float(prev.get("peakBalance") or 0), data["balance"])
+    db.kv_set("account", data)
+    return get_account()
+
+
+@app.post("/api/account/reset-peak")
+def reset_peak():
+    acc = get_account()
+    acc["peakBalance"] = acc["balance"]
+    db.kv_set("account", acc)
+    return acc
+
+
+@app.get("/api/account/outlook")
+def outlook():
+    acc = get_account()
+    st = journal_stats([{**p, "r": p["r"]} for p in db.get_plans() if p["status"] != "open"])
+    ts = trader_stats(db.get_trades())
+    measured = ts["overall"]
+    win = measured["winRatePct"] if measured and measured["trades"] >= 20 else None
+    avg_r = measured["avgR"] if measured and measured["trades"] >= 20 else None
+    return {"outlook": account_outlook(acc, win, avg_r), "modelStats": st, "desk": desk_status(acc, db.get_trades())}
+
+
+# ---------- risk desk, sizing & pre-trade gate ----------
+@app.get("/api/risk")
+def risk_status():
+    return desk_status(get_account(), db.get_trades())
+
+
+@app.post("/api/position-size")
+def size(req: SizeRequest):
+    acc = get_account()
+    inst = db.get_instrument(req.instrumentId) if req.instrumentId else None
+    trades = db.get_trades()
+    desk = desk_status(acc, trades)
+    gate_reasons = list(desk["reasons"]) if not desk["canTrade"] else []
+    closed = sorted((t for t in trades if t["status"] == "closed" and t["closed_t"]), key=lambda t: t["closed_t"])
+    if closed and (closed[-1]["pnl"] or 0) < 0 and req.riskPct is not None and req.riskPct > float(acc["riskPct"]):
+        gate_reasons.append(f"Raising risk to {req.riskPct:g}% right after a loss (normal {acc['riskPct']:g}%) is the "
+                            "classic tilt pattern. Use your normal risk.")
+    mult = desk["riskMultiplier"]
+    coaching = None
+    if req.emotion:
+        e = EMOTIONS.get(req.emotion.lower())
+        if not e:
+            raise HTTPException(422, f"Unknown emotion. Use one of: {', '.join(EMOTIONS)}")
+        allowed, emult, coaching = e
+        if not allowed:
+            gate_reasons.append(f"Emotional state '{req.emotion}': {coaching}")
+        mult *= emult if allowed else 1
+    if req.confidence is not None and req.confidence <= 2:
+        mult *= 0.5
+        gate_reasons_soft = "Low conviction: size halved."
+    else:
+        gate_reasons_soft = None
+    if req.newsSoon:
+        gate_reasons.append("High-impact news is due soon. Professionals stand aside around releases.")
+    news = news_for(inst, acc) if inst else None
+    if news and news["blackout"] and acc.get("newsGate", True):
+        gate_reasons.append("Economic calendar: " + "; ".join(_fmt_event(e) for e in news["blackout"][:3])
+                            + f". No new trades from {acc['newsBeforeMin']} min before to {acc['newsAfterMin']} min after high-impact releases.")
+    if req.planVerdict and req.planVerdict not in ("TAKE", "CONSIDER"):
+        gate_reasons.append("The analysis engine does not support this trade (verdict: NO TRADE).")
+    risk_pct = (req.riskPct if req.riskPct is not None else float(acc["riskPct"])) * mult
+    risk_pct = min(risk_pct, max(0.0, desk["remainingDailyLoss"] / acc["balance"] * 100) if acc["balance"] else risk_pct)
+    res = position_size(acc, spec_of(inst), req.direction, req.entry, req.stop, req.targets, risk_pct)
+    notes = [n for n in [gate_reasons_soft, coaching if not gate_reasons else None] if n]
+    label = inst["label"] if inst else None
+    if label and res.get("ok") and res.get("riskAmount"):
+        open_ = [t for t in trades if t["status"] == "open"]
+        xb, xn = exposure_check(open_, float(acc["balance"] or 0),
+                                {"label": label, "direction": req.direction, "risk": res["riskAmount"]},
+                                float(acc.get("maxCurrencyRiskPct", RULE_DEFAULTS["maxCurrencyRiskPct"])))
+        gate_reasons += xb
+        notes += xn
+    if label and kill_zone(now_ms()) is None and spec_of(inst).get("assetClass") != "crypto"             and not any(a in ("BTC", "ETH", "SOL") for a, _ in legs(label)):
+        notes.append("Outside the London / New York kill zones: liquidity is thinner and moves are less reliable.")
+    if inst:
+        spec = spec_of(inst)
+        risks = live_market_risks(inst, acc, spec)
+        gate_reasons += [b[0].upper() + b[1:] + "." for b in risks["blockers"]]
+        notes += risks["warnings"]
+        cs = db.get_candles(inst["id"], 3000)
+        stop_dist = abs(req.entry - req.stop)
+        gr = gap_risk(cs, inst["candle_sec"]) if risks["kind"] != "crypto" and cs else None
+        if gr and res.get("ok") and res.get("qty") and stop_dist and gr["p90"] > stop_dist:
+            safe = res["qty"] * stop_dist / gr["p90"]
+            notes.append(f"Gap risk: 1 in 10 session opens jumped {gr['p90']:.6g}, {gr['p90'] / stop_dist:.1f}x your stop "
+                         f"distance. If you hold through a session break, about {safe:,.4g} keeps the same worst-case "
+                         f"loss (vs {res['qty']:,.4g}).")
+        if risks["kind"] == "india_stock" and cs and (cb := circuit(cs)):
+            if cb["at"]:
+                gate_reasons.append(f"At the {cb['band']:g}% circuit limit ({cb['movePct']:+.1f}%): the stock can lock "
+                                    "and you may not be able to exit.")
+            elif cb["near"]:
+                notes.append(f"{cb['toBandPct']:.1f}% from the {cb['band']:g}% circuit limit: exits can freeze if it locks.")
+    if mult < 1:
+        notes.append(f"Risk scaled to {mult * 100:.0f}% of normal ({risk_pct:.2f}% of account).")
+    return {**res, "allowed": not gate_reasons and res.get("ok", False), "blockers": gate_reasons,
+            "notes": notes, "riskPctUsed": risk_pct, "desk": desk, "news": news}
+
+
+# ---------- journals ----------
+@app.get("/api/journal/plans")
+def plan_journal(instrumentId: Optional[int] = None):
+    rows = db.get_plans(instrumentId)
+    return {"plans": rows, "stats": journal_stats(rows)}
+
+
+@app.get("/api/trades")
+def list_trades():
+    rows = db.get_trades()
+    return {"trades": rows, "stats": trader_stats(rows), "desk": desk_status(get_account(), rows),
+            "emotions": list(EMOTIONS)}
+
+
+@app.post("/api/trades")
+def open_trade(t: TradeOpen):
+    if t.emotion.lower() not in EMOTIONS:
+        raise HTTPException(422, f"Unknown emotion. Use one of: {', '.join(EMOTIONS)}")
+    if (t.entry - t.stop) * (1 if t.direction == "LONG" else -1) <= 0:
+        raise HTTPException(422, "Stop must be on the losing side of entry")
+    inst = db.get_instrument(t.instrumentId) if t.instrumentId else None
+    spec = spec_of(inst)
+    mult = float(spec["multiplier"])
+    risk = abs(t.entry - t.stop) * t.qty * mult
+    tid = db.add_trade({
+        "instrument_id": t.instrumentId, "label": t.label, "direction": t.direction, "opened_t": t.openedT or now_ms(),
+        "entry": t.entry, "stop": t.stop, "target": t.target, "qty": t.qty, "multiplier": mult, "risk_amount": risk,
+        "plan_score": t.planScore, "plan_verdict": t.planVerdict, "emotion_before": t.emotion.lower(),
+        "confidence": t.confidence, "followed_plan": int(t.followedPlan), "setup": t.setup, "notes": t.notes,
+    })
+    return db.get_trade(tid)
+
+
+@app.post("/api/trades/{trade_id}/close")
+def close_trade(trade_id: int, body: TradeClose):
+    tr = db.get_trade(trade_id)
+    if not tr:
+        raise HTTPException(404, "Trade not found")
+    if tr["status"] != "open":
+        raise HTTPException(409, "Trade already closed")
+    d = 1 if tr["direction"] == "LONG" else -1
+    acc = get_account()
+    inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
+    fee_pct = spec_of(inst)["feePct"]
+    fee_pct = float(fee_pct if fee_pct is not None else acc["feePct"]) / 100
+    gross = (body.exit - tr["entry"]) * d * tr["qty"] * tr["multiplier"]
+    fees = (tr["entry"] + body.exit) * tr["qty"] * tr["multiplier"] * fee_pct
+    pnl = gross - fees
+    r = pnl / tr["risk_amount"] if tr["risk_amount"] else None
+    db.close_trade(trade_id, {
+        "closed_t": body.closedT or now_ms(), "exit": body.exit, "pnl": pnl, "r": r, "fees": fees,
+        "emotion_after": body.emotionAfter, "mistakes": body.mistakes, "lessons": body.lessons,
+        "followed_plan": None if body.followedPlan is None else int(body.followedPlan),
+    })
+    # realised P&L flows into the account balance and the drawdown tracker
+    if acc.get("balance"):
+        acc["balance"] = round(float(acc["balance"]) + pnl, 8)
+        acc["peakBalance"] = max(float(acc.get("peakBalance") or 0), acc["balance"])
+        db.kv_set("account", acc)
+    return db.get_trade(trade_id)
+
+
+@app.delete("/api/trades/{trade_id}")
+def remove_trade(trade_id: int):
+    if not db.delete_trade(trade_id):
+        raise HTTPException(404, "Trade not found")
+    return {"ok": True}
+
+
+# ======================================================================== investing
+class InvestSettingsModel(BaseModel):
+    discountRatePct: float = Field(12.0, gt=1, le=40)
+    terminalGrowthPct: float = Field(3.0, ge=0, le=8)
+    marginOfSafetyPct: float = Field(25.0, ge=0, le=80)
+    riskFreePct: float = Field(7.0, ge=0, le=30)
+    maxGrowthPct: float = Field(15.0, ge=0, le=50)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.terminalGrowthPct >= self.discountRatePct:
+            raise ValueError("terminal growth must be below the discount rate")
+        return self
+
+
+class ManualStock(BaseModel):
+    symbol: str = Field(min_length=1, max_length=40)
+    name: Optional[str] = Field(None, max_length=200)
+    currency: Optional[str] = Field(None, max_length=10)
+    sector: Optional[str] = Field(None, max_length=100)
+    isFinancial: bool = False
+    price: float = Field(gt=0)
+    financialsCsv: str = Field(min_length=10, max_length=2_000_000)
+    priceCsv: Optional[str] = Field(None, max_length=20_000_000)
+
+
+class PriceUpdate(BaseModel):
+    price: float = Field(gt=0)
+
+
+def invest_settings() -> dict:
+    return {**fa.INVEST_DEFAULTS, **(db.kv_get("invest") or {})}
+
+
+def _norm_symbol(s: str) -> str:
+    return s.strip().upper()
+
+
+def _analyze_and_store(sym: str, d: dict) -> dict:
+    a = fa.analyze_stock(d["years"], d["price"], invest_settings(), bool(d.get("isFinancial")), d.get("history"))
+    d.update(verdict=a["verdict"], quality=a["qualityScore"], valuation=a["valuation"], upside=a["value"]["upsidePct"])
+    db.save_stock(sym, d)
+    return a
+
+
+def _stock_response(sym: str) -> dict:
+    st = db.get_stock(sym)
+    if not st:
+        raise HTTPException(404, "Stock not analysed yet")
+    a = fa.analyze_stock(st["years"], st["price"], invest_settings(), bool(st["is_financial"]), st["history"])
+    meta = {k: st.get(k) for k in ("symbol", "name", "currency", "sector", "price", "source", "updated_at", "note")}
+    meta["isFinancial"] = bool(st["is_financial"])
+    return {"stock": meta, "analysis": a}
+
+
+@app.get("/api/invest/provider")
+def invest_provider():
+    return provider_status()
+
+
+@app.get("/api/invest/template", response_class=PlainTextResponse)
+def invest_template():
+    return fa.TEMPLATE
+
+
+@app.get("/api/invest/settings")
+def get_invest_settings():
+    return invest_settings()
+
+
+@app.put("/api/invest/settings")
+def put_invest_settings(body: InvestSettingsModel):
+    db.kv_set("invest", body.model_dump())
+    for st in db.list_stocks():
+        full = db.get_stock(st["symbol"])
+        _analyze_and_store(st["symbol"], {**full, "isFinancial": bool(full["is_financial"])})
+    return invest_settings()
+
+
+@app.get("/api/invest/stocks")
+def invest_list():
+    return db.list_stocks()
+
+
+@app.get("/api/invest/stocks/{symbol}")
+def invest_get(symbol: str):
+    return _stock_response(_norm_symbol(symbol))
+
+
+@app.post("/api/invest/stocks/manual")
+def invest_manual(body: ManualStock):
+    sym = _norm_symbol(body.symbol)
+    try:
+        years = fa.parse_financials_csv(body.financialsCsv)
+        hist = fa.parse_price_csv(body.priceCsv) if body.priceCsv else None
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    _analyze_and_store(sym, {"name": body.name or sym, "currency": body.currency, "sector": body.sector,
+                             "isFinancial": body.isFinancial, "price": body.price, "years": years,
+                             "history": hist, "source": "manual"})
+    return _stock_response(sym)
+
+
+class ScreenerUpload(BaseModel):
+    symbol: Optional[str] = Field(None, max_length=40)
+    fileBase64: str = Field(min_length=10, max_length=15_000_000)
+    price: Optional[float] = Field(None, gt=0)
+    isFinancial: bool = False
+
+
+@app.post("/api/invest/stocks/screener")
+def invest_screener(body: ScreenerUpload):
+    try:
+        raw = base64.b64decode(body.fileBase64.split(",")[-1], validate=False)
+        d = parse_screener_xlsx(raw)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if body.price:
+        d["price"] = body.price
+    if not d.get("price"):
+        raise HTTPException(422, "No current price in the file; enter it in the price box.")
+    sym = _norm_symbol(body.symbol or (d.get("name") or "").split()[0] if (body.symbol or d.get("name")) else "")
+    if not sym:
+        raise HTTPException(422, "Enter a symbol (the file has no company name).")
+    d["name"] = d.get("name") or sym
+    d["isFinancial"] = body.isFinancial
+    _analyze_and_store(sym, d)
+    return _stock_response(sym)
+
+
+@app.post("/api/invest/stocks/{symbol}/fetch")
+def invest_fetch(symbol: str, source: Literal["auto", "yfinance", "sec"] = "auto"):
+    sym = _norm_symbol(symbol)
+    st = provider_status()
+    if not st["enabled"]:
+        raise HTTPException(503, st["note"])
+    try:
+        d = provider_fetch(sym, source)
+    except Exception as e:  # provider errors are surfaced to the user as-is
+        raise HTTPException(502, f"Data provider error: {e}")
+    _analyze_and_store(sym, d)
+    return _stock_response(sym)
+
+
+@app.put("/api/invest/stocks/{symbol}/price")
+def invest_price(symbol: str, body: PriceUpdate):
+    sym = _norm_symbol(symbol)
+    st = db.get_stock(sym)
+    if not st:
+        raise HTTPException(404, "Stock not analysed yet")
+    _analyze_and_store(sym, {**st, "price": body.price, "isFinancial": bool(st["is_financial"])})
+    return _stock_response(sym)
+
+
+@app.delete("/api/invest/stocks/{symbol}")
+def invest_delete(symbol: str):
+    if not db.delete_stock(_norm_symbol(symbol)):
+        raise HTTPException(404, "Not found")
+    return {"ok": True}
+
+
+# ---------- historical candles from free sources ----------
+class HistoryFetch(BaseModel):
+    source: Literal["yahoo", "mt5", "oanda", "binance", "bybit", "okx", "coinbase", "kraken", "upstox", "dhan"]
+    symbol: str = Field(min_length=1, max_length=100)
+    candleSec: int = Field(300, ge=60, le=86400)
+    days: int = Field(60, ge=1, le=7300)
+    label: Optional[str] = Field(None, max_length=200)
+    autoUpdate: bool = True
+
+
+@app.get("/api/history/sources")
+def history_sources():
+    return marketdata.sources_status()
+
+
+@app.post("/api/history/fetch")
+def history_fetch(req: HistoryFetch):
+    try:
+        candles, meta = marketdata.fetch_candles(req.source, req.symbol, req.candleSec, req.days)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except Exception as e:  # network / provider errors are shown to the user as-is
+        raise HTTPException(502, str(e))
+    sym = req.symbol.strip()
+    label = req.label or f"{meta.get('name') or sym} ({sym})"
+    key = f"{req.source}:{sym.upper()}|{req.candleSec}"
+    iid = db.upsert_instrument(key, label, req.source, None, req.candleSec)
+    db.add_candles(iid, candles)
+    inst = db.get_instrument(iid)
+    spec = db.get_spec(inst)
+    if not spec:  # first load: take contract details from the source; later edits in Setup are kept
+        spec = dict(SPEC_DEFAULTS)
+        if meta.get("assetClass"):
+            spec["assetClass"] = meta["assetClass"]
+        if meta.get("lotSize"):
+            spec["lotSize"] = float(meta["lotSize"])
+        spec.update(meta.get("spec") or {})
+    spec["feed"] = {"source": req.source, "symbol": sym}
+    spec["autoUpdate"] = req.autoUpdate
+    db.set_spec(iid, spec)
+    _refresh(iid)
+    return {"instrumentId": iid, "imported": len(candles), "candleSec": req.candleSec, "days": meta["days"],
+            "from": candles[0]["t"], "to": candles[-1]["t"], "name": meta.get("name"), "note": meta.get("note")}
+
+
+# ---------- economic calendar (Forex Factory) ----------
+@app.get("/api/calendar")
+def calendar(currencies: Optional[str] = None, impact: str = "High,Medium,Low,Holiday", refresh: bool = False):
+    if refresh:
+        econcal.refresh()
+    evs = econcal.events(blocking=True)
+    want = {i.strip().capitalize() for i in impact.split(",") if i.strip()}
+    curs = {c.strip().upper() for c in currencies.split(",")} if currencies else None
+    evs = [e for e in evs if e["impact"] in want and (curs is None or e["currency"] in curs)]
+    return {"status": econcal.status(), "events": evs}
+
+
+@app.get("/api/instruments/{instrument_id}/news")
+def instrument_news(instrument_id: int):
+    return news_for(_require(instrument_id))
+
+
+# ---------- live (forming) candle ----------
+class LiveCandle(BaseModel):
+    key: str = Field(min_length=1, max_length=1000)
+    candle: Candle
+
+
+@app.post("/api/live")
+def post_live(req: LiveCandle):
+    inst = db.instrument_by_key(req.key)
+    if not inst:
+        raise HTTPException(404, "Unknown instrument key; send candles first")
+    live.push(inst["id"], req.candle.model_dump())
+    return {"ok": True}
+
+
+def _store_closed(iid: int, candles: list[dict]) -> None:
+    db.add_candles(iid, candles)
+    _refresh(iid)
+
+
+@app.get("/api/instruments/{instrument_id}/live")
+def instrument_live(instrument_id: int):
+    inst = _require(instrument_id)
+    last = db.get_candles(instrument_id, 1)
+    return live.get(instrument_id, inst["candle_sec"], spec_of(inst), last[-1]["t"] if last else 0, _store_closed)
+
+
+# ======================================================================== market context & order flow
+@app.get("/api/context")
+def market_context(refresh: bool = False):
+    if refresh and context.enabled():
+        context.refresh(force=True)
+    return context.snapshot()
+
+
+@app.get("/api/instruments/{instrument_id}/context")
+def instrument_context(instrument_id: int):
+    inst = _require(instrument_id)
+    news = news_for(inst)
+    plan = db.get_instrument(instrument_id)
+    return context.for_instrument(inst_text(inst), news["currencies"], plan.get("plan_direction"))
+
+
+@app.get("/api/instruments/{instrument_id}/orderflow")
+def instrument_orderflow(instrument_id: int):
+    inst = _require(instrument_id)
+    spec = spec_of(inst)
+    sym = orderflow.exchange_symbol(inst, spec)
+    if not sym:
+        return {"available": False, "reason": "Exchange order flow is only available for crypto instruments."}
+    if not orderflow.enabled():
+        return {"available": False, "reason": "Order flow is disabled (TSA_ORDERFLOW=0)."}
+    return {"available": True, **orderflow.get(sym, "bybit" if (spec.get("feed") or {}).get("source") == "bybit" else "binance")}
+
+
+# ======================================================================== news reaction & manual events
+class ManualEvent(BaseModel):
+    t: int = Field(gt=0)
+    currency: str = Field(min_length=3, max_length=3)
+    title: str = Field(min_length=1, max_length=200)
+    impact: Literal["High", "Medium", "Low", "Holiday"] = "High"
+    forecast: Optional[str] = Field(None, max_length=40)
+    previous: Optional[str] = Field(None, max_length=40)
+    actual: Optional[str] = Field(None, max_length=40)
+
+
+@app.get("/api/calendar/events")
+def calendar_events(source: Optional[Literal["ff", "manual"]] = None, days: int = Query(60, ge=1, le=3650)):
+    return db.get_events(now_ms() - days * 86400_000, source=source)
+
+
+@app.post("/api/calendar/events")
+def add_calendar_event(e: ManualEvent):
+    db.save_events([{**e.model_dump(), "currency": e.currency.upper()}], "manual")
+    return {"ok": True}
+
+
+@app.delete("/api/calendar/events/{event_id}")
+def delete_calendar_event(event_id: int):
+    if not db.delete_event(event_id):
+        raise HTTPException(404, "Manual event not found (feed events can't be deleted)")
+    return {"ok": True}
+
+
+@app.get("/api/instruments/{instrument_id}/news-reaction")
+def news_reaction(instrument_id: int):
+    inst = _require(instrument_id)
+    candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    news = news_for(inst)
+    if not candles:
+        return {"byEvent": [], "recent": [], "horizons": [], "currencies": news["currencies"]}
+    evs = db.get_events(candles[0]["t"], candles[-1]["t"])
+    out = newsreact.reactions(candles, inst["candle_sec"], evs, news["currencies"])
+    upcoming = []
+    for e in news["upcoming"]:
+        typ = newsreact.typical_for(out, e["title"], e["currency"])
+        upcoming.append({**e, "typical": typ})
+    return {**out, "currencies": news["currencies"], "upcoming": upcoming,
+            "actualsNote": "Forex Factory's free feed has no actual values; add actuals to manual events to see surprise effects."}
+
+
+# ======================================================================== walk-forward validation
+class ValidationRun(BaseModel):
+    instrumentIds: list[int] = Field(default_factory=list, max_length=30)
+    evals: int = Field(800, ge=100, le=5000)
+    step: int = Field(2, ge=1, le=20)
+    slippagePct: float = Field(0.01, ge=0, le=2)
+    folds: int = Field(4, ge=2, le=8)
+    tuneStops: bool = False      # also test stop buffers per instrument (runs the engine once per buffer)
+    exits: Literal["target", "managed"] = "target"   # how trades are graded (see validate.collect)
+
+
+@app.post("/api/validation/run")
+def validation_run(body: ValidationRun):
+    acc = get_account()
+    insts = [db.get_instrument(i) for i in body.instrumentIds] if body.instrumentIds else db.list_instruments()
+    insts = [i for i in insts if i]
+    s, min_rr, cur = current_settings(), float(acc["minRR"]), current_weights()
+
+    def work(progress):
+        by: dict[str, list] = {}
+        per = []
+        loaded = []
+        for inst in insts:
+            cs = db.get_candles(inst["id"], ANALYSIS_CANDLES)
+            if len(cs) >= 300:
+                loaded.append((inst, cs))
+        runs = 1 + (len(validate.STOP_BUFFERS) if body.tuneStops else 0)
+        total = runs * sum(len(range(max(80, len(cs) - body.evals), len(cs) - 1, body.step)) for _, cs in loaded)
+        done = [0]
+
+        def tick():
+            done[0] += 1
+            if done[0] % 10 == 0:
+                progress(done[0], total, "rebuilding plans")
+
+        for inst, cs in loaded:
+            fee = spec_of(inst)["feePct"]
+            fee = float(fee if fee is not None else acc["feePct"])
+            gopts = opts_for(inst_text(inst), spec_of(inst), acc)
+            cands = validate.collect(cs, inst["candle_sec"], s, min_rr, body.evals, body.step, fee, body.slippagePct,
+                                     tick=tick, guard=gopts, exits=body.exits)
+            by[inst["label"]] = cands
+            row = {"instrument": inst["label"], "id": inst["id"], "candidates": len(cands), "feePct": fee,
+                   "avgCostR": sum(c["costR"] for c in cands) / len(cands) if cands else None,
+                   "stopBufferAtr": gopts["stopBufferAtr"],
+                   "current": validate.stats(validate.simulate({inst["label"]: cands}, {**validate.W, **(cur or {})}))}
+            if body.tuneStops:
+                cur_b = gopts["stopBufferAtr"]
+                by_buf = {cur_b: cands}
+                for b in validate.STOP_BUFFERS:
+                    if b != cur_b:
+                        by_buf[b] = validate.collect(cs, inst["candle_sec"], s, min_rr, body.evals, body.step, fee,
+                                                     body.slippagePct, tick=tick, guard={**gopts, "stopBufferAtr": b},
+                                                     exits=body.exits)
+                    else:
+                        done[0] += len(range(max(80, len(cs) - body.evals), len(cs) - 1, body.step))
+                row["stopStudy"] = validate.stop_study(by_buf, cur_b, {**validate.W, **(cur or {})}, body.folds)
+            per.append(row)
+        if not by:
+            raise RuntimeError("No instrument has 300+ candles. Load history first.")
+        progress(total, total, "tuning weights")
+        res = validate.walk_forward(by, body.folds, cur)
+        res.update(perInstrument=per, settings=body.model_dump(), t=now_ms(),
+                   liveJournal=journal_stats([p for p in db.get_plans() if p["status"] != "open"]))
+        db.kv_set("validation:last", res)
+        return res
+
+    return jobs.start("validation", work, {"instruments": [i["label"] for i in insts]})
+
+
+@app.get("/api/forward")
+def forward_results(instrumentId: Optional[int] = None):
+    return forward.summary(effective_variant, instrumentId)
+
+
+@app.get("/api/adapt")
+def adapt_state(refresh: bool = False):
+    st = adapt.update(current_variant, base_weights()) if refresh else adapt.state()
+    return {**st, "enabled": bool(get_account().get("adaptive", True)), "baseWeights": base_weights()}
+
+
+@app.delete("/api/adapt")
+def adapt_reset():
+    adapt.reset()
+    return {"ok": True}
+
+
+@app.delete("/api/forward")
+def forward_reset(instrumentId: Optional[int] = None):
+    return {"deleted": db.fwd_clear(instrumentId)}
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    j = jobs.get(job_id)
+    if not j:
+        raise HTTPException(404, "Job not found (jobs are kept in memory until the backend restarts)")
+    return j
+
+
+@app.get("/api/validation/latest")
+def validation_latest():
+    return {"job": jobs.latest("validation"), "result": db.kv_get("validation:last"),
+            "weights": current_weights(), "defaults": validate.W}
+
+
+class WeightsBody(BaseModel):
+    weights: dict[str, float]
+
+
+@app.put("/api/weights")
+def put_weights(body: WeightsBody):
+    w = {k: float(v) for k, v in body.weights.items() if k in validate.W and 0 <= float(v) <= 100}
+    if not w or sum(w.values()) <= 0:
+        raise HTTPException(422, "Weights must include at least one known check with a positive weight")
+    db.kv_set("weights", {"weights": {**validate.W, **w}, "t": now_ms()})
+    return {"weights": current_weights()}
+
+
+@app.delete("/api/weights")
+def reset_weights():
+    db.kv_set("weights", {})
+    return {"weights": None, "defaults": validate.W}
+
+
+# ======================================================================== scanner
+class Watchlist(BaseModel):
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=100)
+    source: Literal["yahoo", "mt5", "oanda", "binance", "bybit", "okx", "coinbase", "kraken", "upstox", "dhan"]
+    sec: int = Field(3600, ge=60, le=86400)
+    days: int = Field(120, ge=5, le=3650)
+    feePct: Optional[float] = Field(None, ge=0, le=5)   # per-side cost for this list; account default if empty
+    symbols: list[str] = Field(min_length=1, max_length=scanner.MAX_SYMBOLS)
+
+
+def watchlists() -> list[dict]:
+    saved = db.kv_get("watchlists")
+    return saved["items"] if saved and saved.get("items") else scanner.DEFAULT_WATCHLISTS
+
+
+@app.get("/api/scanner/watchlists")
+def get_watchlists():
+    return watchlists()
+
+
+@app.put("/api/scanner/watchlists")
+def put_watchlists(items: list[Watchlist]):
+    for w in items:
+        if w.sec not in marketdata.SOURCES[w.source]["intervals"]:
+            raise HTTPException(422, f"{w.name}: {w.source} doesn't support {w.sec}s candles")
+    db.kv_set("watchlists", {"items": [w.model_dump() for w in items]})
+    return watchlists()
+
+
+@app.post("/api/scanner/run/{watchlist_id}")
+def scanner_run(watchlist_id: str):
+    wl = next((w for w in watchlists() if w["id"] == watchlist_id), None)
+    if not wl:
+        raise HTTPException(404, "Watchlist not found")
+    acc = get_account()
+    s, min_rr, w = current_settings(), float(acc["minRR"]), current_weights()
+
+    def work(progress):
+        res = scanner.run(wl, s, min_rr, w, int(acc["newsBeforeMin"]), int(acc["newsAfterMin"]), progress,
+                          float(acc["feePct"]), acc)
+        db.kv_set(f"scan:{watchlist_id}", res)
+        return res
+
+    return jobs.start("scanner", work, {"watchlist": wl["name"]})
+
+
+@app.get("/api/scanner/latest/{watchlist_id}")
+def scanner_latest(watchlist_id: str):
+    return {"job": jobs.latest("scanner"), "result": db.kv_get(f"scan:{watchlist_id}")}
+
+
+# ======================================================================== replay practice
+class PracticeStart(BaseModel):
+    instrumentId: int
+    seed: Optional[int] = None
+
+
+class PracticeAnswer(BaseModel):
+    choice: Literal["LONG", "SHORT", "SKIP"]
+    stop: Optional[float] = Field(None, gt=0)
+    target: Optional[float] = Field(None, gt=0)
+
+
+def _practice(sid: str) -> dict:
+    ses = db.kv_get(f"practice:{sid}")
+    if not ses:
+        raise HTTPException(404, "Practice session not found")
+    return ses
+
+
+def _practice_view(ses: dict, candles: list[dict]) -> dict:
+    inst = db.get_instrument(ses["instrumentId"])
+    return {"session": {k: ses[k] for k in ("id", "instrumentId", "i", "answered")}, "label": inst["label"] if inst else "",
+            "candleSec": inst["candle_sec"] if inst else None, "candles": practice.view(candles, ses["i"]),
+            "remaining": len(candles) - 1 - ses["i"], "score": practice.tally(ses["rounds"]), "rounds": ses["rounds"][-20:]}
+
+
+@app.post("/api/practice/start")
+def practice_start(body: PracticeStart):
+    _require(body.instrumentId)
+    candles = db.get_candles(body.instrumentId, ANALYSIS_CANDLES)
+    try:
+        ses = practice.new_session(body.instrumentId, len(candles), body.seed)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    db.kv_set(f"practice:{ses['id']}", ses)
+    return _practice_view(ses, candles)
+
+
+@app.get("/api/practice/{sid}")
+def practice_get(sid: str):
+    ses = _practice(sid)
+    return _practice_view(ses, db.get_candles(ses["instrumentId"], ANALYSIS_CANDLES))
+
+
+@app.post("/api/practice/{sid}/answer")
+def practice_answer(sid: str, body: PracticeAnswer):
+    ses = _practice(sid)
+    if ses["answered"]:
+        raise HTTPException(409, "Already answered; step forward first")
+    inst = _require(ses["instrumentId"])
+    candles = db.get_candles(inst["id"], ANALYSIS_CANDLES)
+    rv = practice.reveal(candles, ses["i"], inst["candle_sec"], current_settings(), float(get_account()["minRR"]),
+                         body.choice, body.stop, body.target, current_weights())
+    ses["rounds"].append({"t": rv["t"], "choice": body.choice, "engineAction": rv["engine"]["action"],
+                          "engineScore": rv["engine"]["score"], "agree": rv["agree"], "userR": rv["user"]["r"] or 0.0,
+                          "engineR": rv["engine"]["r"] or 0.0})
+    ses["answered"] = True
+    db.kv_set(f"practice:{sid}", ses)
+    return {**rv, "score": practice.tally(ses["rounds"])}
+
+
+@app.post("/api/practice/{sid}/next")
+def practice_next(sid: str, bars: int = Query(0, ge=0, le=500)):
+    ses = _practice(sid)
+    candles = db.get_candles(ses["instrumentId"], ANALYSIS_CANDLES)
+    import random
+
+    ses["i"] = min(len(candles) - practice.MIN_FORWARD // 4, ses["i"] + (bars or random.randint(8, 40)))
+    ses["answered"] = False
+    if len(candles) - 1 - ses["i"] < 30:
+        ses["i"] = practice.new_session(ses["instrumentId"], len(candles))["i"]  # ran out of future: jump elsewhere
+    db.kv_set(f"practice:{sid}", ses)
+    return _practice_view(ses, candles)
+
+
+# ======================================================================== weekly review
+@app.get("/api/review/weekly")
+def weekly_review(weekStart: Optional[int] = None):
+    start = review.week_start(weekStart or now_ms())
+    acc = get_account()
+    return review.weekly(db.get_trades(5000), db.get_plans(limit=5000), acc, start,
+                         db.get_events(start - 86400_000, start + review.WEEK_MS + 86400_000))
+
+
+# ======================================================================== investing extras & portfolio
+class PeersBody(BaseModel):
+    symbols: list[str] = Field(default_factory=list, max_length=12)
+
+
+class OwnershipBody(BaseModel):
+    promoterPct: Optional[float] = Field(None, ge=0, le=100)
+    promoterPctPrev: Optional[float] = Field(None, ge=0, le=100)
+    pledgePct: Optional[float] = Field(None, ge=0, le=100)
+
+
+def _yf_guard(fn, *a):
+    try:
+        return fn(*a)
+    except ImportError:
+        raise HTTPException(503, "yfinance is not installed")
+    except Exception as e:
+        raise HTTPException(502, f"Yahoo: {str(e)[:200]}")
+
+
+@app.get("/api/invest/stocks/{symbol}/peers")
+def stock_peers(symbol: str):
+    sym = _norm_symbol(symbol)
+    st = db.get_stock(sym)
+    extra = db.get_stock_extra(sym) if st else {}
+    peers = extra.get("peers")
+    if not peers and st:
+        peers = [x["symbol"] for x in db.list_stocks() if x["symbol"] != sym and x.get("sector") and x["sector"] == st.get("sector")]
+    if not peers:
+        return {"symbol": sym, "peers": [], "compare": [], "medians": {}, "errors": [],
+                "note": "Add peer symbols (same industry) to compare valuation and returns against."}
+    return _yf_guard(invest_extra.peers, sym, peers)
+
+
+@app.put("/api/invest/stocks/{symbol}/peers")
+def put_stock_peers(symbol: str, body: PeersBody):
+    sym = _norm_symbol(symbol)
+    if not db.get_stock(sym):
+        raise HTTPException(404, "Stock not analysed yet")
+    extra = db.get_stock_extra(sym)
+    extra["peers"] = [_norm_symbol(x) for x in body.symbols if x.strip()]
+    db.set_stock_extra(sym, extra)
+    return stock_peers(sym)
+
+
+@app.get("/api/invest/stocks/{symbol}/quarterly")
+def stock_quarterly(symbol: str):
+    return _yf_guard(invest_extra.quarterly, _norm_symbol(symbol))
+
+
+@app.get("/api/invest/stocks/{symbol}/ownership")
+def stock_ownership(symbol: str):
+    sym = _norm_symbol(symbol)
+    return _yf_guard(invest_extra.ownership, sym, db.get_stock_extra(sym).get("ownership"))
+
+
+@app.put("/api/invest/stocks/{symbol}/ownership")
+def put_stock_ownership(symbol: str, body: OwnershipBody):
+    sym = _norm_symbol(symbol)
+    if not db.get_stock(sym):
+        raise HTTPException(404, "Stock not analysed yet")
+    extra = db.get_stock_extra(sym)
+    extra["ownership"] = body.model_dump()
+    db.set_stock_extra(sym, extra)
+    return stock_ownership(sym)
+
+
+class PortfolioSettings(BaseModel):
+    baseCurrency: str = Field("INR", min_length=3, max_length=3)
+    maxPositionPct: float = Field(15, gt=0, le=100)
+    maxSectorPct: float = Field(35, gt=0, le=100)
+    minPositions: int = Field(8, ge=1, le=100)
+
+
+class HoldingBody(BaseModel):
+    qty: float = Field(gt=0)
+    avgPrice: float = Field(gt=0)
+    currency: Optional[str] = Field(None, max_length=3)
+    sector: Optional[str] = Field(None, max_length=80)
+    targetPct: Optional[float] = Field(None, ge=0, le=100)
+
+
+def portfolio_settings() -> dict:
+    return {**invest_extra.PORTFOLIO_DEFAULTS, **(db.kv_get("portfolio:settings") or {})}
+
+
+@app.get("/api/portfolio")
+def get_portfolio():
+    return invest_extra.portfolio(portfolio_settings())
+
+
+@app.put("/api/portfolio/settings")
+def put_portfolio_settings(body: PortfolioSettings):
+    db.kv_set("portfolio:settings", {**body.model_dump(), "baseCurrency": body.baseCurrency.upper()})
+    return portfolio_settings()
+
+
+@app.put("/api/portfolio/holdings/{symbol}")
+def put_holding(symbol: str, body: HoldingBody):
+    db.upsert_holding(_norm_symbol(symbol), {**body.model_dump(), "currency": body.currency.upper() if body.currency else None})
+    return {"ok": True}
+
+
+@app.delete("/api/portfolio/holdings/{symbol}")
+def delete_holding(symbol: str):
+    if not db.delete_holding(_norm_symbol(symbol)):
+        raise HTTPException(404, "Holding not found")
+    return {"ok": True}

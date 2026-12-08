@@ -1,0 +1,85 @@
+// Service worker: badge text per tab, desktop notifications, and syncing candles to the local backend.
+const DEFAULT_BACKEND = 'http://localhost:8000';
+const BADGE = {
+  'STRONG BUY': { text: 'BUY+', color: '#0f9d58' },
+  BUY: { text: 'BUY', color: '#34a853' },
+  HOLD: { text: 'HOLD', color: '#777777' },
+  SELL: { text: 'SELL', color: '#ea4335' },
+  'STRONG SELL': { text: 'SEL+', color: '#b31412' },
+  WAIT: { text: '…', color: '#999999' },
+};
+
+async function backendUrl() {
+  const { settings } = await chrome.storage.sync.get('settings');
+  return ((settings && settings.backendUrl) || DEFAULT_BACKEND).replace(/\/+$/, '');
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  const tabId = sender.tab && sender.tab.id;
+
+  if (msg.type === 'badge' && tabId != null) {
+    const b = BADGE[msg.action] || { text: '', color: '#777777' };
+    chrome.action.setBadgeText({ tabId, text: msg.action ? b.text : '' });
+    chrome.action.setBadgeBackgroundColor({ tabId, color: b.color });
+  }
+
+  if (msg.type === 'notify') {
+    chrome.notifications.create({
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: `${msg.action} — ${msg.site}`,
+      message: `${msg.price}\n${msg.reason || ''}\nSuggestion only. Verify before trading.`,
+      priority: 1,
+    });
+  }
+
+  // Forward candles to the Python backend. Done here (not in the page) to avoid page CORS / CSP rules.
+  if (msg.type === 'sync') {
+    (async () => {
+      try {
+        const res = await fetch(`${await backendUrl()}/api/ingest`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg.payload),
+        });
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {}
+        reply({ ok: res.ok, status: res.status, body });
+      } catch (e) {
+        reply({ ok: false, error: String(e) });
+      }
+    })();
+    return true; // async reply
+  }
+
+  if (msg.type === 'orderbook') {
+    (async () => {
+      try {
+        const res = await fetch(`${await backendUrl()}/api/orderbook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg.payload),
+        });
+        reply({ ok: res.ok });
+      } catch (e) {
+        reply({ ok: false, error: String(e) });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'live') {
+    // fire-and-forget: the forming candle for the dashboard's live chart
+    backendUrl()
+      .then((url) => fetch(`${url}/api/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(msg.payload) }))
+      .catch(() => {});
+    return false;
+  }
+
+  if (msg.type === 'backendUrl') {
+    backendUrl().then((url) => reply({ url }));
+    return true;
+  }
+});

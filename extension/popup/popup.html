@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { width: 300px; margin: 0; font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #e5e7eb; background: #111827; }
+      header { padding: 10px 12px; background: #1f2937; font-weight: 600; }
+      main { padding: 10px 12px; }
+      .status { background: #1f2937; border-radius: 8px; padding: 8px; margin-bottom: 10px; }
+      .sub { color: #9ca3af; font-size: 11px; }
+      .row { display: flex; gap: 6px; margin: 6px 0; }
+      button { flex: 1; background: #374151; color: #e5e7eb; border: 0; border-radius: 6px; padding: 7px; cursor: pointer; font: inherit; }
+      button:hover { background: #4b5563; }
+      button.primary { background: #2563eb; }
+      button.primary:hover { background: #1d4ed8; }
+      details { margin-top: 10px; }
+      summary { cursor: pointer; color: #9ca3af; }
+      label { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; gap: 8px; }
+      input, select { background: #1f2937; color: #e5e7eb; border: 1px solid #374151; border-radius: 4px; padding: 3px 5px; width: 110px; font: inherit; }
+      input[type='checkbox'] { width: auto; }
+      .err { color: #f87171; font-size: 12px; min-height: 16px; }
+      .disc { color: #6b7280; font-size: 10px; text-align: center; margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <header>Trade Signal Assistant</header>
+    <main>
+      <div class="status" id="status">Loading…</div>
+      <div class="row">
+        <button class="primary" id="pick">Pick price element</button>
+      </div>
+      <div class="row">
+        <button id="toggle">Show / hide panel</button>
+        <button id="dash">Open dashboard</button>
+      </div>
+
+      <details>
+        <summary>Settings</summary>
+        <label>Candle size
+          <select id="candleSec">
+            <option value="5">5 seconds</option>
+            <option value="15">15 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">1 minute</option>
+            <option value="300">5 minutes</option>
+            <option value="900">15 minutes</option>
+          </select>
+        </label>
+        <label>EMA fast <input id="emaFast" type="number" min="2" max="200" /></label>
+        <label>EMA slow <input id="emaSlow" type="number" min="3" max="400" /></label>
+        <label>RSI period <input id="rsiPeriod" type="number" min="2" max="100" /></label>
+        <label>RSI oversold <input id="rsiLow" type="number" min="1" max="99" /></label>
+        <label>RSI overbought <input id="rsiHigh" type="number" min="1" max="99" /></label>
+        <label>Desktop alerts <input id="notify" type="checkbox" /></label>
+        <label>Backend URL <input id="backendUrl" type="text" /></label>
+        <label>Dashboard URL <input id="dashboardUrl" type="text" /></label>
+        <div class="err" id="err"></div>
+        <div class="row"><button class="primary" id="save">Save</button></div>
+        <div class="sub">These settings drive the in-page panel. Dashboard analysis uses the settings saved in the dashboard.</div>
+      </details>
+      <div class="disc">Suggestions only, not financial advice. Never places trades.</div>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

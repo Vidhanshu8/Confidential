@@ -1,0 +1,257 @@
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { Api } from '../api';
+import { errText } from '../components/sizing-panel';
+import { fmtMoney, fmtR } from '../format';
+import { Account, Desk, ModelStats, Outlook } from '../models';
+
+@Component({
+  selector: 'app-account-page',
+  imports: [FormsModule],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <div class="page-head"><h1>Account &amp; risk</h1></div>
+    <p class="muted intro">
+      Professionals decide how much they can lose before they think about how much they can make. Set these once and
+      the app sizes every trade, enforces your limits, and locks you out when your rules say stop.
+    </p>
+
+    @if (a(); as acc) {
+      <div class="grid">
+        <div class="card">
+          <h2>Account</h2>
+          <label>Account balance <input type="number" min="0" step="any" [(ngModel)]="acc.balance" /></label>
+          <label>Currency <input [(ngModel)]="acc.currency" maxlength="10" /></label>
+          <label title="1 = cash, no leverage">Leverage available <input type="number" min="1" step="any" [(ngModel)]="acc.leverage" /></label>
+          <label title="Cap on the margin a single position may use">Max position size, % of account <input type="number" min="1" max="100" [(ngModel)]="acc.maxPositionPct" /></label>
+          <label>Default fee % per side <input type="number" min="0" step="0.01" [(ngModel)]="acc.feePct" /></label>
+          @if (acc.peakBalance) {
+            <p class="muted small">Peak balance {{ fmtMoney(acc.peakBalance, acc.currency) }} (used for drawdown throttling).
+              <button class="btn small" (click)="resetPeak()">Reset peak to current</button></p>
+          }
+        </div>
+
+        <div class="card">
+          <h2>Risk appetite</h2>
+          <div class="presets">
+            @for (k of presetKeys; track k) {
+              <button class="btn" [class.primary]="acc.riskAppetite === k" (click)="applyPreset(acc, k)">{{ k }}</button>
+            }
+            <button class="btn" [class.primary]="acc.riskAppetite === 'custom'" (click)="acc.riskAppetite = 'custom'">custom</button>
+          </div>
+          <label>Risk per trade, % of account <input type="number" min="0.05" max="10" step="0.05" [(ngModel)]="acc.riskPct" (ngModelChange)="acc.riskAppetite = 'custom'" /></label>
+          <label>Max daily loss, % <input type="number" min="0.5" max="50" step="0.5" [(ngModel)]="acc.maxDailyLossPct" (ngModelChange)="acc.riskAppetite = 'custom'" /></label>
+          <label>Minimum reward : risk <input type="number" min="0.5" max="20" step="0.1" [(ngModel)]="acc.minRR" (ngModelChange)="acc.riskAppetite = 'custom'" /></label>
+          <label>Max open trades <input type="number" min="1" max="50" [(ngModel)]="acc.maxOpenTrades" (ngModelChange)="acc.riskAppetite = 'custom'" /></label>
+        </div>
+
+        <div class="card">
+          <h2>Profit expectations</h2>
+          <label>Monthly target, % <input type="number" min="0" step="0.5" [(ngModel)]="acc.monthlyTargetPct" /></label>
+          <label title="Used until the journal has 20+ of your trades">Expected win rate, % <input type="number" min="1" max="99" [(ngModel)]="acc.expectedWinRatePct" /></label>
+          <label>Trades per month <input type="number" min="1" [(ngModel)]="acc.tradesPerMonth" /></label>
+        </div>
+
+        <div class="card">
+          <h2>Discipline rules</h2>
+          <label>Max trades per day <input type="number" min="1" [(ngModel)]="acc.maxTradesPerDay" /></label>
+          <label>Cool-down after N losses in a row <input type="number" min="1" [(ngModel)]="acc.cooldownAfterLosses" /></label>
+          <label>Cool-down length, minutes <input type="number" min="0" [(ngModel)]="acc.cooldownMinutes" /></label>
+          <label>Max total open risk, % <input type="number" min="0.5" step="0.5" [(ngModel)]="acc.maxOpenRiskPct" /></label>
+          <label>Halve risk at drawdown ≥ % <input type="number" min="1" [(ngModel)]="acc.drawdownThrottle1Pct" /></label>
+          <label>Quarter risk at drawdown ≥ % <input type="number" min="1" [(ngModel)]="acc.drawdownThrottle2Pct" /></label>
+          <label title="Uses the economic calendar (Forex Factory). Block new trades around high-impact releases for the instrument's currencies.">
+            Block trades around high-impact news <input type="checkbox" class="chk" [(ngModel)]="acc.newsGate" />
+          </label>
+          <label>News window: minutes before <input type="number" min="0" max="720" [(ngModel)]="acc.newsBeforeMin" /></label>
+          <label>News window: minutes after <input type="number" min="0" max="720" [(ngModel)]="acc.newsAfterMin" /></label>
+        </div>
+
+        <div class="card">
+          <h2>Exposure &amp; tilt guards</h2>
+          <label title="Net risk on one currency or asset across open trades. Long EURUSD + long GBPUSD = short USD twice.">
+            Max net risk per currency / asset, % <input type="number" min="0.5" step="0.5" [(ngModel)]="acc.maxCurrencyRiskPct" /></label>
+          <label title="A trade opened this soon after a losing trade closed is flagged as a revenge trade, and new trades are blocked until it passes.">
+            Revenge window after a loss, minutes <input type="number" min="0" [(ngModel)]="acc.revengeMinutes" /></label>
+          <label title="Risk on a trade right after a loss above this multiple of your typical risk counts as sizing up on tilt.">
+            Size-up after loss flag at ×<input type="number" min="1" step="0.1" [(ngModel)]="acc.sizeUpAfterLossX" /></label>
+          <label>Overtrading: trades within the window <input type="number" min="2" [(ngModel)]="acc.overtradeCount" /></label>
+          <label>Overtrading window, minutes <input type="number" min="5" [(ngModel)]="acc.overtradeWindowMin" /></label>
+          <label title="High tilt score (e.g. a revenge trade at bigger size) locks trading for this long after the last flagged trade.">
+            Tilt lock-out, minutes <input type="number" min="0" [(ngModel)]="acc.tiltLockMinutes" /></label>
+          <p class="muted small">Tilt score over 24h: revenge 2, size-up after loss 2, overtrading 1, outside sessions 0.5. 2+ halves your risk; 4+ locks trading.</p>
+        </div>
+
+        <div class="card">
+          <h2>Manipulation guards &amp; exits</h2>
+          <label title="The stop sits this many ATRs beyond the structure that invalidates the idea (at least 3× the spread), and is pushed past equal highs/lows, previous day/week extremes, the Asian range and round numbers near it.">
+            Stop buffer beyond structure, × ATR <input type="number" min="0" max="3" step="0.05" [(ngModel)]="acc.stopBufferAtr" /></label>
+          <label title="Block new setups for 10 candles after an abnormal volume burst (z ≥ 4) with a range ≥ 2.5 ATR and no scheduled release: pumps, liquidation cascades, a thin book being pushed.">
+            Stand aside after unexplained spikes <input type="checkbox" class="chk" [(ngModel)]="acc.spikeGuard" /></label>
+          <label title="Average daily traded value below this blocks USD-quoted crypto and US stocks as too thin. 0 turns it off.">
+            Min daily traded value, USD <input type="number" min="0" step="100000" [(ngModel)]="acc.minTurnoverUsd" /></label>
+          <label title="Same for Indian stocks, in rupees (5 crore = 50,000,000). 0 turns it off.">
+            Min daily traded value, INR <input type="number" min="0" step="1000000" [(ngModel)]="acc.minTurnoverInr" /></label>
+          <label title="MT5 / OANDA / order-book instruments: stand aside while the live spread is this many times its normal level (rollover, news, thin liquidity).">
+            Block when spread exceeds normal by × <input type="number" min="1" max="50" step="0.5" [(ngModel)]="acc.maxSpreadX" /></label>
+          <label title="Managed: half off at TP1, stop to breakeven, rest to TP2, time stop. Single target: hold the whole position to the plan's target. The plan's management notes follow this; the Live test shows which works better for you.">
+            Exit style <select [(ngModel)]="acc.exitStyle"><option value="managed">Managed (TP1 + breakeven + TP2)</option><option value="target">Single target</option></select></label>
+          <label title="Let live shadow-trade results switch each instrument's stop buffer / exit style (only on strong evidence: 30+ live trades, 90% confidence) and re-learn the confluence weights from live probe trades. Every change is logged on the Live test page.">
+            Adaptive learning from live results <input type="checkbox" class="chk" [(ngModel)]="acc.adaptive" /></label>
+          <label title="Paper-trade every stop-buffer / exit variant on live data (Live test page). Nothing is sent to a broker.">
+            Run the live forward test <input type="checkbox" class="chk" [(ngModel)]="acc.forwardTest" /></label>
+          <p class="muted small">Also always on: spoofed-wall filter on crypto books, abnormal-wick and circuit-limit warnings, gap-risk sizing, rollover and weekend warnings.</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn primary" (click)="save(acc)">Save</button>
+        @if (msg()) { <span [class]="ok() ? 'pos' : 'neg'">{{ msg() }}</span> }
+      </div>
+
+      @if (out(); as o) {
+        <div class="card">
+          <h2>Reality check</h2>
+          <div class="tiles">
+            <div class="tile"><span class="muted">Risk per trade</span><b>{{ fmtMoney(o.riskPerTrade, acc.currency) }}</b></div>
+            <div class="tile"><span class="muted">Daily loss limit</span><b>{{ fmtMoney(o.dailyLossLimit, acc.currency) }}</b></div>
+            <div class="tile"><span class="muted">Break-even win rate at {{ acc.minRR }}R</span><b>{{ o.breakevenWinRatePct.toFixed(0) }}%</b></div>
+            <div class="tile"><span class="muted">Expectancy / trade</span><b [class]="o.expectancyR > 0 ? 'pos' : 'neg'">{{ fmtR(o.expectancyR) }}</b>
+              <span class="muted small">at {{ o.winRateUsedPct.toFixed(0) }}% win rate ({{ o.winRateSource }})</span></div>
+            <div class="tile"><span class="muted">Expected month</span><b [class]="o.expectedMonthlyPct >= 0 ? 'pos' : 'neg'">{{ o.expectedMonthlyPct.toFixed(1) }}%</b>
+              <span class="muted small">target {{ acc.monthlyTargetPct }}%</span></div>
+            <div class="tile"><span class="muted">Likely losing streak</span><b>{{ o.likelyLosingStreak ?? '–' }} in a row</b>
+              <span class="muted small">≈ {{ o.drawdownAfterStreakPct?.toFixed(1) }}% drawdown</span></div>
+          </div>
+          @if (o.tradesNeededForTarget) {
+            <p>To reach {{ acc.monthlyTargetPct }}% a month you need about <b>{{ o.tradesNeededForTarget.toFixed(0) }}</b> trades at this expectancy.</p>
+          }
+          @for (n of o.notes; track n) {
+            <div class="flag amber">{{ n }}</div>
+          }
+          <p class="muted small">
+            Expectancy assumes every winner reaches your minimum R:R and every loser is −1R. Losing streaks are normal even with an edge;
+            plan your size so the likely streak doesn't hurt.
+          </p>
+        </div>
+      }
+
+      @if (desk(); as d) {
+        <div class="card">
+          <h2>Risk desk right now</h2>
+          <p><b [class]="d.level === 'green' ? 'pos' : d.level === 'red' ? 'neg' : ''">{{ d.canTrade ? 'Clear to trade' : 'Trading locked' }}</b>
+            · today {{ fmtMoney(d.todayPnl, acc.currency) }} of −{{ fmtMoney(d.dailyLossLimit, acc.currency) }} allowed
+            · {{ d.consecutiveLosses }} losses in a row · drawdown {{ d.drawdownPct.toFixed(1) }}% · risk multiplier ×{{ d.riskMultiplier }}</p>
+          @for (r of d.reasons; track r) { <div class="flag" [class]="d.canTrade ? 'flag amber' : 'flag red'">{{ r }}</div> }
+          @if (d.tilt; as t) {
+            <p class="small">Tilt score (24h): <b [class]="t.level === 'high' ? 'neg' : t.level === 'mild' ? 'warn-t' : 'pos'">{{ t.score }} · {{ t.level }}</b>
+              @for (x of t.recent; track x.id) { <span class="muted"> · {{ x.label }}: {{ x.flags.join(', ') }}</span> }</p>
+          }
+          @if (d.exposure?.length) {
+            <h3>Net exposure across open trades (risk-weighted)</h3>
+            <table class="tbl">
+              <thead><tr><th>Currency / asset</th><th class="num">Net risk</th><th class="num">% of account</th><th>From</th></tr></thead>
+              <tbody>
+                @for (x of d.exposure!; track x.asset) {
+                  <tr>
+                    <td><b>{{ x.asset }}</b> {{ x.net > 0 ? 'long' : x.net < 0 ? 'short' : 'flat' }}</td>
+                    <td class="num">{{ fmtMoney(x.net, acc.currency) }}</td>
+                    <td class="num" [class.neg]="abs(x.netPct ?? 0) > acc.maxCurrencyRiskPct">{{ x.netPct !== null ? (x.netPct > 0 ? '+' : '') + x.netPct.toFixed(2) + '%' : '–' }}</td>
+                    <td class="small muted">@for (t of x.trades; track $index) { <span>{{ t.label }} ({{ t.side }}) </span> }</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            <p class="muted small">Positive = the book gains if that currency/asset rises. Long EURUSD and long GBPUSD both make you short USD: one idea, double risk.</p>
+          }
+        </div>
+      }
+
+      @if (model(); as m) {
+        <div class="card">
+          <h2>Model track record (all instruments)</h2>
+          <p>{{ m.trades }} graded plans · win rate {{ m.winRatePct != null ? m.winRatePct.toFixed(0) + '%' : '–' }} · avg {{ fmtR(m.avgR) }} · total {{ fmtR(m.totalR) }}</p>
+        </div>
+      }
+    } @else {
+      <p class="muted">Loading…</p>
+    }
+  `,
+  styles: `
+    .intro { max-width: 820px; margin-top: -6px; }
+    h3 { font-size: 13px; color: var(--text-secondary); margin: 12px 0 4px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+    label { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 8px 0; font-size: 13px; }
+    label input { width: 130px; }
+    label input.chk { width: 18px; height: 18px; }
+    .presets { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+    .presets .btn { text-transform: capitalize; }
+    .actions { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 8px 0; }
+    .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 2px; }
+    .tile b { font-size: 18px; font-variant-numeric: tabular-nums; }
+    .flag { margin-top: 8px; padding: 6px 10px; border-radius: 6px; font-size: 13px; }
+    .flag.red { background: rgba(220, 60, 61, .12); color: var(--critical-text); }
+    .flag.amber { background: rgba(251, 179, 21, .10); color: var(--warning); }
+    .small { font-size: 12px; } .btn.small { padding: 2px 8px; font-size: 12px; }
+  `,
+})
+export class AccountPage {
+  private api = inject(Api);
+  a = signal<Account | null>(null);
+  presets = signal<Record<string, Partial<Account>>>({});
+  out = signal<Outlook | null>(null);
+  desk = signal<Desk | null>(null);
+  model = signal<ModelStats | null>(null);
+  msg = signal('');
+  ok = signal(true);
+  protected presetKeys = ['conservative', 'moderate', 'aggressive'] as const;
+  protected readonly fmtMoney = fmtMoney;
+  protected abs = Math.abs;
+  protected readonly fmtR = fmtR;
+
+  constructor() {
+    this.load();
+  }
+
+  async load() {
+    const r = await this.api.account();
+    this.a.set({ ...r.account });
+    this.presets.set(r.presets);
+    this.refreshOutlook();
+  }
+
+  async refreshOutlook() {
+    try {
+      const o = await this.api.outlook();
+      this.out.set(o.outlook);
+      this.desk.set(o.desk);
+      this.model.set(o.modelStats);
+    } catch {
+      /* backend offline */
+    }
+  }
+
+  applyPreset(acc: Account, k: 'conservative' | 'moderate' | 'aggressive') {
+    Object.assign(acc, this.presets()[k] ?? {}, { riskAppetite: k });
+    this.a.set({ ...acc });
+  }
+
+  async save(acc: Account) {
+    try {
+      const saved = await this.api.saveAccount({ ...acc });
+      this.a.set({ ...saved });
+      this.ok.set(true);
+      this.msg.set('Saved ✓');
+      this.refreshOutlook();
+    } catch (e) {
+      this.ok.set(false);
+      this.msg.set(errText(e));
+    }
+  }
+
+  async resetPeak() {
+    const r = await this.api.resetPeak();
+    this.a.set({ ...r });
+    this.refreshOutlook();
+  }
+}

@@ -1,0 +1,75 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>DEMO-COIN / USD (simulated)</title>
+    <style>
+      body { font-family: system-ui, sans-serif; background: #0b1220; color: #e5e7eb; padding: 32px; display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+      .card { background: #111827; border: 1px solid #374151; border-radius: 12px; padding: 20px 26px; }
+      .sym, .lbl { color: #9ca3af; font-size: 13px; }
+      .px { font-size: 42px; font-weight: 700; margin: 6px 0; }
+      .up { color: #4ade80; } .down { color: #f87171; }
+      table { border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+      td, th { padding: 2px 10px; text-align: right; }
+      th { color: #9ca3af; font-weight: 500; }
+      #asks td:first-child { color: #f87171; } #bids td:first-child { color: #4ade80; }
+      p { color: #9ca3af; max-width: 520px; }
+    </style>
+  </head>
+  <body>
+    <div>
+      <div class="card">
+        <div class="sym">DEMO-COIN / USD · simulated feed</div>
+        <div class="px"><span id="last-price">1,234.56</span></div>
+        <div id="chg">+0.00%</div>
+        <div class="lbl" style="margin-top:10px">24h volume</div>
+        <div id="volume" style="font-size:20px;font-weight:600">0</div>
+      </div>
+      <p>
+        Test page for the extension. Price is a random walk with changing trends; volume rises faster on big moves; the
+        order book leans toward the current trend. Pick the price, then use <b>Add volume</b> (choose "cumulative") and
+        <b>Add order book</b> (click the bids table, then the asks table) in the panel.
+      </p>
+    </div>
+    <div class="card">
+      <div class="lbl">Order book</div>
+      <table><thead><tr><th>Price</th><th>Size</th><th>Total</th></tr></thead><tbody id="asks"></tbody></table>
+      <div style="height:8px"></div>
+      <table><tbody id="bids"></tbody></table>
+    </div>
+    <script>
+      let p = 1234.56, start = p, t = 0, vol = 1_000_000;
+      const fmt = (x, d = 2) => x.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+      function book(trend) {
+        const rows = (side) => {
+          let tot = 0, html = '';
+          for (let i = 1; i <= 10; i++) {
+            const price = side === 'ask' ? p + i * 0.25 : p - i * 0.25;
+            const lean = side === 'bid' ? 1 + Math.max(0, trend) * 3 : 1 + Math.max(0, -trend) * 3;
+            const size = (Math.random() * 4 + 1) * lean * (Math.random() < 0.08 ? 6 : 1);
+            tot += size;
+            html += `<tr><td>${fmt(price)}</td><td>${fmt(size, 3)}</td><td>${fmt(tot, 3)}</td></tr>`;
+          }
+          return html;
+        };
+        document.getElementById('asks').innerHTML = rows('ask');
+        document.getElementById('bids').innerHTML = rows('bid');
+      }
+      setInterval(() => {
+        t++;
+        const trend = Math.sin(t / 120) * 0.35;
+        const step = trend + (Math.random() - 0.5) * 1.6;
+        p = Math.max(1, p + step);
+        vol += Math.round(200 + Math.abs(step) * 900 + Math.random() * 300);
+        document.getElementById('last-price').textContent = fmt(p);
+        document.getElementById('volume').textContent = fmt(vol, 0);
+        const chg = (p / start - 1) * 100;
+        const c = document.getElementById('chg');
+        c.textContent = (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%';
+        c.className = chg >= 0 ? 'up' : 'down';
+        if (t % 4 === 0) book(trend);
+      }, 500);
+      book(0);
+    </script>
+  </body>
+</html>

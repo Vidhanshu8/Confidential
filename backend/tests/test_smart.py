@@ -91,7 +91,7 @@ def test_plan_cache_reuses_until_data_changes(monkeypatch):
     monkeypatch.setattr(main, "spec_of", lambda inst: {"feePct": None})
     main._plan_cache.clear()
     inst = {"id": 99001, "candle_sec": 60, "key": "x", "label": "x"}
-    acc = {"minRR": 2.0, "feePct": 0.05}
+    acc = {"minRR": 2.0, "feePct": 0.05, "engine": "classic"}
     cs = make_candles(800)
     a = main.core_plan(inst, cs, acc)
     a["warnings"].append("mutated")          # callers get a copy

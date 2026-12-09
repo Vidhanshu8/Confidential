@@ -143,6 +143,8 @@ MIGRATIONS = [
     ("stocks", "note", "ALTER TABLE stocks ADD COLUMN note TEXT"),
     ("stocks", "extra", "ALTER TABLE stocks ADD COLUMN extra TEXT"),
     ("fwd_trades", "checks", "ALTER TABLE fwd_trades ADD COLUMN checks TEXT"),
+    ("fwd_trades", "exit_rules", "ALTER TABLE fwd_trades ADD COLUMN exit_rules TEXT"),
+    ("fwd_trades", "exit_reason", "ALTER TABLE fwd_trades ADD COLUMN exit_reason TEXT"),
 ]
 
 _lock = threading.Lock()        # serialises writers (SQLite allows one writer at a time)
@@ -485,12 +487,13 @@ def delete_stock(sym: str) -> bool:
 def fwd_add(tr: dict) -> bool:
     with _lock, conn() as c:
         cur = c.execute("""INSERT OR IGNORE INTO fwd_trades (instrument_id, variant, buffer, exits, plan_t, issued_at,
-                           direction, verdict, score, ref_price, stop, tp1, tp2, target, fee_pct, checks)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           direction, verdict, score, ref_price, stop, tp1, tp2, target, fee_pct, checks, exit_rules)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (tr["instrument_id"], tr["variant"], tr["buffer"], tr["exits"], tr["plan_t"], tr["issued_at"],
                          tr["direction"], tr["verdict"], tr["score"], tr["ref_price"], tr["stop"], tr.get("tp1"),
                          tr.get("tp2"), tr["target"], tr.get("fee_pct") or 0.0,
-                         json.dumps(tr["checks"]) if tr.get("checks") is not None else None))
+                         json.dumps(tr["checks"]) if tr.get("checks") is not None else None,
+                         json.dumps(tr["exit_rules"]) if tr.get("exit_rules") else None))
         return cur.rowcount > 0
 
 
@@ -521,3 +524,9 @@ def fwd_clear(instrument_id: Optional[int] = None) -> int:
         if instrument_id is None:
             return c.execute("DELETE FROM fwd_trades").rowcount
         return c.execute("DELETE FROM fwd_trades WHERE instrument_id = ?", (instrument_id,)).rowcount
+
+
+def delete_candles(instrument_id: int, ts: list[int]) -> int:
+    with _lock, conn() as c:
+        return c.executemany("DELETE FROM candles WHERE instrument_id = ? AND t = ?",
+                             [(instrument_id, int(t)) for t in ts]).rowcount

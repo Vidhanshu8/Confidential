@@ -25,6 +25,7 @@ import { RiskBanner } from './components/risk-banner';
           <a routerLink="/markets" routerLinkActive="on">Markets</a>
           <a routerLink="/calendar" routerLinkActive="on">Calendar</a>
           <a routerLink="/practice" routerLinkActive="on">Practice</a>
+          <a routerLink="/options" routerLinkActive="on">Options (India)</a>
           <a routerLink="/live-test" routerLinkActive="on">Live test</a>
           <a routerLink="/lab" routerLinkActive="on">Lab</a>
           <a routerLink="/journal" routerLinkActive="on">Journal</a>

@@ -9,6 +9,7 @@ export const routes: Routes = [
   { path: 'markets', loadComponent: () => import('./pages/markets-page').then((m) => m.MarketsPage), title: 'Markets & COT · Trade Signals' },
   { path: 'practice', loadComponent: () => import('./pages/practice-page').then((m) => m.PracticePage), title: 'Replay practice · Trade Signals' },
   { path: 'live-test', loadComponent: () => import('./pages/live-test-page').then((m) => m.LiveTestPage), title: 'Live test · Trade Signals' },
+  { path: 'options', loadComponent: () => import('./pages/options-page').then((m) => m.OptionsPage), title: 'Options (India) · Trade Signals' },
   { path: 'lab', loadComponent: () => import('./pages/lab-page').then((m) => m.LabPage), title: 'Model lab · Trade Signals' },
   { path: 'invest/portfolio', loadComponent: () => import('./pages/portfolio-page').then((m) => m.PortfolioPage), title: 'Portfolio · Trade Signals' },
   { path: 'calendar', loadComponent: () => import('./pages/calendar-page').then((m) => m.CalendarPage), title: 'Economic calendar · Trade Signals' },

@@ -212,3 +212,21 @@ def opts_for(text: str, spec: dict, rules: dict, spread: Optional[float] = None)
                                    else rules.get("stopBufferAtr", GUARD_DEFAULTS["stopBufferAtr"])),
             "spikeGuard": bool(rules.get("spikeGuard", True)), "spread": spread,
             "newsTimes": news_times(text, spec.get("newsCurrencies"))}
+
+
+# Typical per-side cost (% of price: half the spread plus commission) for instruments without a fee in Setup.
+# The account fee (default 0.05 %, a stock-broker figure) is ~10x too high for gold or major FX and would wrongly
+# fail every short-timeframe setup on the after-cost R:R gate.
+MARKET_FEES = [(r"XAU|GOLD|GC=F", 0.006), (r"XAG|SILVER|SI=F", 0.02)]
+KIND_FEES = {"fx": 0.005, "crypto": 0.075, "india_stock": 0.03, "india_index": 0.01}
+
+
+def default_fee(text: str, spec: dict, account_fee: float) -> float:
+    import re
+    if spec.get("feePct") is not None:
+        return float(spec["feePct"])
+    up = f"{text} {(spec.get('feed') or {}).get('symbol', '')}".upper()
+    for pat, fee in MARKET_FEES:
+        if re.search(pat, up):
+            return fee
+    return KIND_FEES.get(market_kind(text, spec), float(account_fee))

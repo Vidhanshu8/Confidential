@@ -156,6 +156,10 @@ export class Api {
   forward(instrumentId?: number) {
     return this.get<import('./models').ForwardResult>('/forward' + (instrumentId ? `?instrumentId=${instrumentId}` : ''));
   }
+  optionSymbols() { return this.get<{ indices: string[]; stocks: string[]; tokenSet: boolean }>('/options/symbols'); }
+  options(symbol: string, expiry?: string) {
+    return this.get<import('./models').OptionAnalysis>('/options/' + encodeURIComponent(symbol), expiry ? { expiry } : undefined);
+  }
   adapt(refresh = false) { return this.get<import('./models').AdaptState>('/adapt' + (refresh ? '?refresh=true' : '')); }
   resetAdapt() { return this.send<{ ok: boolean }>('delete', '/adapt'); }
   resetForward(instrumentId?: number) {

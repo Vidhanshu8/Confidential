@@ -28,7 +28,11 @@
   let ui = null;
   let picking = null;
   let backend = { ok: null, url: '' }; // dashboard sync status
-  let lastPlan = null; // deep analysis from the backend (multi-timeframe SMC/ICT)
+  let lastPlan = null; // deep analysis from the backend (multi-timeframe SMC/ICT), confirmed + locked
+  let lastSize = null; // position size for that plan, from the account's risk rules
+  let lastRejected = 0;
+  let jumpTicks = []; // readings far from the current price, waiting to prove they're real
+  const JUMP_CONFIRM = 3; // a jump must repeat on 3 readings in a row before it counts
   let lastVol = null;
   let lastBook = null; // { levels, imbalance }
   let bookTimer = null;
@@ -55,7 +59,13 @@
       .sendMessage({ type: 'sync', payload })
       .then((r) => {
         const ok = !!(r && r.ok);
-        if (ok && r.body && r.body.plan !== undefined) lastPlan = r.body.plan;
+        if (ok && r.body && r.body.plan !== undefined) {
+          const prevPlan = lastPlan;
+          lastPlan = r.body.plan;
+          lastSize = r.body.size || null;
+          lastRejected = r.body.rejected || 0;
+          planAlert(prevPlan, lastPlan);
+        }
         backend.ok = ok;
         render();
       })
@@ -148,15 +158,25 @@
     if (!el) return setStatus('Price element not found on this page. Re-pick it if the layout changed.');
     const price = parsePrice(el.textContent);
     if (price === null) return setStatus('Picked element has no readable number right now.');
+    if (!(price > 0)) return; // a negative or zero "price" is the change figure or a blank, not a quote
     setStatus('');
 
     const prevClose = current ? current.c : candles.length ? candles[candles.length - 1].c : null;
     if (prevClose && Math.abs(price / prevClose - 1) > JUMP_RESET) {
+      // One odd reading is almost always the page showing something else for a moment (another quote, the day's
+      // change, a half-rendered number). Ignore it unless the new level repeats on JUMP_CONFIRM readings in a row.
+      jumpTicks.push(price);
+      const same = jumpTicks.every((x) => Math.abs(x / jumpTicks[0] - 1) < 0.02);
+      if (!same) jumpTicks = [price];
+      if (jumpTicks.length < JUMP_CONFIRM) return;
+      jumpTicks = [];
       candles = [];
       current = null;
       saveData();
       sync([], true);
-      notice = 'Price jumped over 15%. Looks like a different instrument, so history was reset.';
+      notice = 'Price moved over 15% and stayed there. Looks like a different instrument, so history was reset.';
+    } else {
+      jumpTicks = [];
     }
 
     lastPrice = price;
@@ -205,18 +225,41 @@
     const res = Signals.analyze(candles, settings);
     const prev = lastResult && lastResult.action;
     lastResult = res;
-    chrome.runtime.sendMessage({ type: 'badge', action: res.action }).catch(() => {});
-    if (prev && res.action !== prev && res.action !== 'HOLD' && res.action !== 'WAIT' && res.action !== lastAlerted) {
-      lastAlerted = res.action;
-      if (settings.notify) {
-        const top = res.reasons.filter((r) => r.pts !== 0).map((r) => r.text)[0];
-        chrome.runtime
-          .sendMessage({ type: 'notify', action: res.action, site: site.label || HOST, price: fmt(res.price), reason: top })
-          .catch(() => {});
-      }
-    }
-    if (res.action === 'HOLD') lastAlerted = null;
+    // The quick indicator read changes with every candle, so it no longer drives the badge or alerts: the
+    // confirmed deep plan does (see planAlert). It only fills the badge until the dashboard is connected.
+    if (!lastPlan) chrome.runtime.sendMessage({ type: 'badge', action: res.action === 'WAIT' ? 'WAIT' : 'HOLD' }).catch(() => {});
+    void prev;
     render();
+  }
+
+  // Badge + desktop alert from the stable plan: a newly confirmed setup, or the end of one. Never per candle.
+  function planAlert(prev, p) {
+    if (!p) return;
+    const lock = p.lock || {};
+    const badge = lock.status === 'exit' ? 'EXIT' : p.verdict === 'TAKE' || p.verdict === 'CONSIDER' ? (p.direction === 'LONG' ? 'BUY' : 'SELL') : lock.status === 'confirming' ? 'WAIT' : 'HOLD';
+    chrome.runtime.sendMessage({ type: 'badge', action: badge }).catch(() => {});
+    if (!settings.notify) return;
+    const key = `${lock.status}|${p.direction}|${p.entry}`;
+    if (key === lastAlerted) return;
+    if (lock.status === 'new') {
+      lastAlerted = key;
+      chrome.runtime.sendMessage({ type: 'notify', action: `${p.verdict} ${p.direction}`, site: site.label || HOST,
+        price: `Entry ${fmt(p.entry)} · Stop ${fmt(p.stop)} · Target ${fmt(p.target)}`,
+        reason: lastSize && lastSize.ok ? `Size ${fmtQty(lastSize)}` : (p.headline || '') }).catch(() => {});
+    } else if (['stopped', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) && prev && prev.lock && ['active', 'new'].includes(prev.lock.status)) {
+      lastAlerted = key;
+      const urgent = lock.status === 'exit' || lock.status === 'invalidated';
+      chrome.runtime.sendMessage({ type: 'notify', action: urgent ? `EXIT ${lock.direction || ''} NOW` : `Setup ended (${lock.status})`, site: site.label || HOST,
+        price: fmt(lastPrice), reason: lock.reason || '' }).catch(() => {});
+    }
+  }
+
+  function fmtQty(s) {
+    if (!s || !s.ok) return '–';
+    const q = s.qty >= 100 ? Math.round(s.qty).toLocaleString() : (+s.qty.toPrecision(4)).toString();
+    const std = s.stdLots != null ? ` ≈ ${s.stdLots >= 1 ? s.stdLots.toFixed(2) : s.stdLots.toFixed(3)} std lots` : '';
+    const lots = s.lotSize && s.lotSize !== 1 ? ` (${(+s.lots.toPrecision(4))} lots)` : '';
+    return `${q} ${s.contract ? s.contract.unit : 'units'}${lots}${std}`;
   }
 
   // ---------- picker ----------
@@ -350,6 +393,7 @@
     candles = [];
     current = null;
     lastResult = null;
+    lastPlan = lastSize = null;
     chrome.runtime.sendMessage({ type: 'badge', action: null }).catch(() => {});
     render();
   }
@@ -357,6 +401,8 @@
   async function resetData() {
     candles = [];
     current = null;
+    lastPlan = lastSize = null;
+    jumpTicks = [];
     notice = 'History cleared.';
     saveData();
     sync([], true);
@@ -394,7 +440,7 @@
         .h button:hover{color:#fff}
         .b{padding:10px}
         .min .b{display:none}
-        .sub{color:#9ca3af;font-size:11px;word-break:break-all}
+        .sub{color:#9ca3af;font-size:11px;overflow-wrap:anywhere}
         .price{font-size:20px;font-weight:600;margin:4px 0}
         .sig{border-radius:8px;padding:8px;text-align:center;font-size:18px;font-weight:700;color:#fff;margin:8px 0 4px}
         .sc{text-align:center;font-size:11px;color:#9ca3af}
@@ -411,6 +457,12 @@
         .btns .primary{background:#2563eb}.btns .primary:hover{background:#1d4ed8}
         .warn{background:#78350f;color:#fde68a;border-radius:6px;padding:6px;font-size:12px;margin:6px 0}
         .disc{color:#6b7280;font-size:10px;margin-top:8px;text-align:center}
+        .size{background:#1f2937;border-radius:6px;padding:6px 8px;margin:6px 0;font-size:12px}
+        .size .qty{font-size:16px;font-weight:700;color:#fff}
+        .ghost{opacity:.55}
+        .warn-t{color:#fbbf24}
+        details.quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
+        details.quick summary{cursor:pointer;font-size:12px}
       </style>
       <div class="p">
         <div class="h"><b>Trade Signal Assistant</b><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
@@ -469,16 +521,47 @@
     const extras = `<div class="sub">Volume: ${site.volSelector ? (lastVol != null ? fmt(lastVol) : 'not readable') : 'not connected'} ·
       Order book: ${site.bidsSelector ? (lastBook && lastBook.levels ? `${lastBook.levels} levels, imbalance ${(Math.round(lastBook.imbalance * 100) || 0) > 0 ? '+' : ''}${Math.round(lastBook.imbalance * 100) || 0}%` : 'not readable') : 'not connected'}</div>`;
     const p = lastPlan;
-    if (!p) return extras + (backend.ok ? '<div class="sub">Deep analysis: waiting for the next candle…</div>' : '');
-    const col = p.verdict === 'TAKE' ? (p.direction === 'LONG' ? '#0f9d58' : '#b31412') : p.verdict === 'CONSIDER' ? '#b45309' : '#4b5563';
-    const lv = p.direction && p.verdict !== 'WAIT'
-      ? `<div class="lv"><div>Entry<br><b>${fmt(p.entry)}</b></div><div>Stop<br><b>${fmt(p.stop)}</b></div><div>Target<br><b>${fmt(p.target)}</b></div></div>
-         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100</div>`
+    if (!p) return (backend.ok ? '<div class="sub">Trade plan: waiting for the next candle…</div>' : '<div class="warn">Start the backend for the trade plan (entry, stop, target, size).</div>') + extras;
+    const lock = p.lock || {};
+    const live = p.verdict === 'TAKE' || p.verdict === 'CONSIDER';
+    const forming = lock.status === 'confirming';
+    const exitNow = lock.status === 'exit' || lock.status === 'invalidated';
+    const col = exitNow ? '#dc2626' : live ? (p.direction === 'LONG' ? '#0f9d58' : '#b31412') : forming ? '#b45309' : '#4b5563';
+    const tf = p.planSec ? (p.planSec >= 3600 ? p.planSec / 3600 + 'h' : p.planSec / 60 + 'm') : '';
+    const title = exitNow ? `EXIT ${lock.direction || ''} NOW` : forming ? `FORMING ${lock.have}/${lock.need} · ${p.direction}` : `${p.verdict}${p.direction && live ? ' · ' + p.direction : ''}`;
+    const status = lock.status === 'active'
+      ? `<div class="sub pos">Locked setup · ${lock.candles} of ${lock.maxAge} candles · now ${lock.progressR >= 0 ? '+' : ''}${(lock.progressR || 0).toFixed(2)}R</div>`
+      : lock.status === 'new' ? '<div class="sub pos">New setup, confirmed on candle close</div>'
+      : ['stopped', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) ? `<div class="sub ${exitNow ? 'neg' : ''}">${exitNow ? 'Get out: ' : 'Last setup ended: '}${esc(lock.reason || lock.status)}</div>` : '';
+    const ladder = (p.roles || []).map((r) => `<div class="sub rung"><b class="${r.status === 'ok' ? 'pos' : r.status === 'fail' ? 'neg' : r.status === 'wait' ? 'warn-t' : ''}">${r.status === 'ok' ? '✓' : r.status === 'wait' ? '…' : r.status === 'fail' ? '✗' : '○'}</b> ${esc(r.label)} ${esc(r.name)}: ${esc(r.detail)}</div>`).join('');
+    const xr = p.exitRules;
+    const exits = xr && p.direction && (live || lock.status === 'active')
+      ? `<div class="sub" style="word-break:normal">1m exits: ${xr.invalidation != null ? `close ${p.direction === 'LONG' ? 'below' : 'above'} <b>${fmt(xr.invalidation)}</b> · ` : ''}crash candle ≥ ${fmt(2.5 * xr.atrEntry)} against · opposite 5m CHoCH</div>` : '';
+    const showLv = p.direction && p.entry != null && (live || forming);
+    const lv = showLv
+      ? `<div class="lv ${forming ? 'ghost' : ''}"><div>Entry<br><b>${fmt(p.entry)}</b></div><div>Stop-loss<br><b class="neg">${fmt(p.stop)}</b></div><div>Target<br><b class="pos">${fmt(p.target)}</b></div></div>
+         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}</div>`
       : '';
-    return `${extras}
-      <div class="sub" style="margin-top:6px">Deep analysis (multi-timeframe SMC/ICT)</div>
-      <div class="sig" style="background:${col};font-size:15px">${esc(p.verdict)}${p.direction ? ' · ' + esc(p.direction) : ''}</div>
-      <div class="sub" style="color:#d1d5db">${esc(p.headline || '')}</div>${lv}`;
+    const head = p.engine === 'topdown' ? 'Trade plan · top-down SMC/ICT (bias → levels → confirm → entry)' : `Trade plan${tf ? ` · ${tf} closed candles` : ''} (multi-timeframe SMC/ICT)`;
+    return `<div class="sub" style="margin-top:4px">${head}</div>
+      <div class="sig" style="background:${col};font-size:16px">${esc(title)}</div>
+      ${status}
+      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(p.headline || '')}</div>${ladder}${lv}${exits}${showLv ? sizeHtml() : ''}
+      ${lastRejected ? `<div class="sub warn-t">Ignored ${lastRejected} bad price reading(s) from the page.</div>` : ''}${extras}`;
+  }
+
+  function sizeHtml() {
+    const s = lastSize;
+    if (!s) return '';
+    if (!s.ok) return `<div class="size"><b>Position size</b><br><span class="neg">${esc(s.error || 'not available')}</span>${
+      /balance/i.test(s.error || '') ? '<br><span class="sub">Set your balance on the dashboard: Account &amp; Risk.</span>' : ''}</div>`;
+    const blockers = (s.blockers || []).map((b) => `<div class="neg">■ ${esc(b)}</div>`).join('');
+    const notes = (s.notes || []).map((n) => `<div class="sub" style="word-break:normal">▲ ${esc(n)}</div>`).join('');
+    const hint = !s.contract && s.lotSize === 1 ? '<div class="sub" style="word-break:normal">Units = 1 per price point. Set lot size / point value in the dashboard Setup for broker lots.</div>' : '';
+    return `<div class="size"><b>Position size</b> ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>
+      <span class="qty">${fmtQty(s)}</span><br>
+      <span class="sub">risk ${s.riskAmount != null ? s.riskAmount.toFixed(2) : '–'} ${esc(s.currency || '')} (${s.riskPctUsed != null ? s.riskPctUsed.toFixed(2) : '–'}% of account)</span>
+      ${blockers}${notes}${hint}</div>`;
   }
 
   let statusMsg = '';
@@ -528,30 +611,25 @@
       <div class="price">${fmt(lastPrice)}</div>
       ${statusMsg ? `<div class="warn">${esc(statusMsg)}</div>` : ''}
       ${notice ? `<div class="warn">${esc(notice)}</div>` : ''}
-      <div class="sig" style="background:${color}">${r.action === 'WAIT' ? 'COLLECTING DATA' : r.action}</div>
+      ${planHtml()}
+      <details class="quick"><summary>Indicator snapshot: <b style="color:${color}">${r.action === 'WAIT' ? 'collecting' : esc(r.action)}</b>
+        <span class="sub">(${candleLbl}, changes every candle; not a trade signal)</span></summary>
       <div class="sc">score ${r.score > 0 ? '+' : ''}${r.score} · ${candleLbl} candles · ${r.have} collected</div>
       ${
         !r.ready
-          ? `<div class="bar"><i style="width:${pct}%"></i></div><div class="sub">Warming up: ${r.have}/${r.need} candles for full analysis${
-              r.action === 'WAIT' ? ' (first signal after ' + (settings.emaSlow + 1) + ')' : ''
+          ? `<div class="bar"><i style="width:${pct}%"></i></div><div class="sub">Warming up: ${r.have}/${r.need} candles${
+              r.action === 'WAIT' ? ' (first read after ' + (settings.emaSlow + 1) + ')' : ''
             }</div>`
           : ''
       }
-      ${planHtml()}
-      <div class="sub" style="margin-top:6px">Quick indicator read (in-page)</div>
       ${reasons ? `<ul>${reasons}</ul>` : ''}
-      ${
-        r.stop !== null
-          ? `<div class="lv"><div>Stop-loss<br><b>${fmt(r.stop)}</b></div><div>Target<br><b>${fmt(r.target)}</b></div></div>`
-          : ''
-      }
       <table>
         <tr><td>EMA ${settings.emaFast} / ${settings.emaSlow}</td><td>${fmt(I.emaFast)} / ${fmt(I.emaSlow)}</td></tr>
         <tr><td>RSI ${settings.rsiPeriod}</td><td>${I.rsi != null ? I.rsi.toFixed(1) : '–'}</td></tr>
         <tr><td>MACD hist</td><td>${fmt(I.macdHist)}</td></tr>
         <tr><td>Bollinger</td><td>${fmt(I.bbLower)} – ${fmt(I.bbUpper)}</td></tr>
         <tr><td>ATR 14</td><td>${fmt(I.atr)}</td></tr>
-      </table>
+      </table></details>
       <div class="btns">
         <button data-a="pick">Re-pick price</button>
         <button data-a="pickvol">${site.volSelector ? 'Re-pick' : 'Add'} volume</button>

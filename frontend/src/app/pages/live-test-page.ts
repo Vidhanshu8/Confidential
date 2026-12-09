@@ -141,6 +141,26 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
         </div>
       }
 
+      @if (r.stopCompare; as sc) {
+        <div class="card">
+          <h2>Stop placement: 1m swing vs 15m extreme</h2>
+          <p class="muted small">Top-down setups are shadow-traded twice: with the stop under the 1m pullback swing (your settings) and with
+            the wide stop beyond the 15m tap/sweep extreme. The tight stop gets hit more often but risks less per trade; only live results
+            decide which earns more. Judge it after {{ r.minTrades }}+ closed trades each.</p>
+          <table class="tbl">
+            <thead><tr><th>Stop</th><th class="num">Closed</th><th class="num">Open</th><th class="num">Win rate</th><th class="num">Avg R (net)</th><th class="num">Total R</th><th class="num">Max DD (R)</th></tr></thead>
+            <tbody>
+              @for (row of [['1m swing (in use)', sc.swing], ['15m extreme (wide)', sc.wide]]; track $index) {
+                @let s = $any(row[1]);
+                <tr><td>{{ row[0] }}</td><td class="num">{{ s.closed }}</td><td class="num">{{ s.open }}</td><td class="num">{{ pct(s.winRatePct) }}</td>
+                  <td class="num" [class.pos]="(s.avgR ?? 0) > 0" [class.neg]="(s.avgR ?? 0) < 0">{{ fmtR(s.avgR) }}</td>
+                  <td class="num">{{ fmtR(s.totalR) }}</td><td class="num">{{ s.maxDrawdownR.toFixed(1) }}</td></tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      }
+
       @if (r.recent.length) {
         <div class="card">
           <h2>Recently closed</h2>
@@ -150,7 +170,7 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
               @for (t of r.recent; track t.id) {
                 <tr><td>{{ t.label }}</td><td>{{ name(t.variant) }}</td><td>{{ t.direction }}</td><td>{{ t.closed_t ? timeAgo(t.closed_t) : '–' }}</td>
                   <td class="num">{{ fmtNum(t.entry) }}</td><td class="num">{{ fmtNum(t.exit) }}</td>
-                  <td>{{ t.status === 'void' ? 'void (gapped past stop/target)' : t.status }}</td>
+                  <td [title]="t.exit_reason ?? ''">{{ t.status === 'void' ? 'void (gapped past stop/target)' : t.status }}{{ t.exit_reason ? ' · 1m early exit' : '' }}</td>
                   <td class="num" [class.pos]="(t.r_net ?? 0) > 0" [class.neg]="(t.r_net ?? 0) < 0">{{ t.r_net != null ? fmtR(t.r_net) : '–' }}</td></tr>
               }
             </tbody>

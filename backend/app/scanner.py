@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from . import econcal, marketdata
-from .guard import opts_for
+from .guard import default_fee, opts_for
 from .plan import build_plan
 
 DEFAULT_WATCHLISTS = [
@@ -42,6 +42,8 @@ def scan_one(source: str, symbol: str, sec: int, days: int, s, min_rr: float, we
         return {"symbol": symbol, "error": f"only {len(candles)} candles"}
     spec = {"feed": {"source": source, "symbol": symbol}, "assetClass": meta.get("assetClass")}
     gopts = opts_for(f"{symbol} {meta.get('name') or ''}", spec, rules or {})
+    if fee_pct is None:  # no cost set on the watchlist: typical cost for this market, else the account's
+        fee_pct = default_fee(f"{symbol} {meta.get('name') or ''}", spec, float((rules or {}).get("feePct", 0.05)))
     p = build_plan(candles, sec, s, min_rr, weights=weights, fee_pct=fee_pct, guard=gopts)
     news = econcal.news_context(f"{symbol} {meta.get('name') or ''}", None, before_min, after_min)
     return {
@@ -67,7 +69,7 @@ def run(wl: dict, s, min_rr: float, weights: dict | None, before_min: int, after
     with ThreadPoolExecutor(WORKERS) as ex:
         futs = [ex.submit(scan_one, wl["source"], sym, int(wl["sec"]), int(wl.get("days") or 120), s, min_rr, weights,
                           before_min, after_min,
-                          wl["feePct"] if wl.get("feePct") is not None else fee_pct, rules) for sym in syms]
+                          wl["feePct"] if wl.get("feePct") is not None else None, rules) for sym in syms]
         for f in futs:
             results.append(f.result())
             done += 1

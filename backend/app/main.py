@@ -31,12 +31,14 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
-from . import adapt, forward, review, scanner, spreads, validate
-from .guard import GUARD_DEFAULTS, circuit, gap_risk, market_kind, opts_for
+from . import adapt, forward, options as opt, patterns, review, scanner, spreads, stability, validate
+from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
+from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
 from .mtf import rel_volume_series
 from .orderbook import metrics as book_metrics
-from .plan import build_plan, evaluate_outcome, journal_stats, replay
+from .topdown import build_topdown
+from .plan import build_plan, closed_resample, evaluate_outcome, journal_stats, replay
 from .risk import EMOTIONS, RULE_DEFAULTS, desk_status, exposure_check, legs, trader_stats
 from .smc import kill_zone
 from . import fundamentals as fa
@@ -152,6 +154,14 @@ class AccountModel(BaseModel):
     forwardTest: bool = True                    # live shadow-trade test of stop/exit variants (no orders)
     exitStyle: Literal["managed", "target"] = "managed"   # how the plan tells you to exit
     adaptive: bool = True                       # let live shadow-trade results tune stops, exits and weights
+    planMinTfSec: int = Field(300, ge=60, le=14400)   # plans use closed candles of at least this timeframe
+    confirmCandles: int = Field(2, ge=1, le=5)        # closes a new setup must survive before it is shown
+    engine: Literal["topdown", "classic"] = "topdown"  # topdown: 4h bias, 15m levels, 5m confirm, 1m entry
+    tfBias: int = Field(14400, ge=60, le=86400)
+    tfLevels: int = Field(900, ge=60, le=14400)
+    tfConfirm: int = Field(300, ge=60, le=3600)
+    tfEntry: int = Field(60, ge=60, le=900)
+    topdownStop: Literal["swing", "structure"] = "swing"  # swing: under the 1m pullback; structure: beyond the 15m extreme
     newsGate: bool = True                       # block sizing around high-impact releases
     newsBeforeMin: int = Field(30, ge=0, le=720)
     newsAfterMin: int = Field(15, ge=0, le=720)
@@ -220,7 +230,9 @@ def current_settings() -> Settings:
 
 
 NEWS_DEFAULTS = {"newsGate": True, "newsBeforeMin": 30, "newsAfterMin": 15, "forwardTest": True, "exitStyle": "managed",
-                 "adaptive": True}
+                 "adaptive": True, "planMinTfSec": 300, "confirmCandles": 2,
+                 "engine": "topdown", "tfBias": 14400, "tfLevels": 900, "tfConfirm": 300, "tfEntry": 60,
+                 "topdownStop": "swing"}
 
 
 def get_account() -> dict:
@@ -269,7 +281,7 @@ def latest_book(instrument_id: int) -> Optional[dict]:
 def base_weights() -> dict:
     """Weights you set (Lab / API) or the defaults: the starting point the adaptive layer learns from."""
     w = db.kv_get("weights")
-    return {**validate.W, **(w.get("weights") if w else {})}
+    return {**validate.W, "entry": 10, **(w.get("weights") if w else {})}  # "entry": the top-down 1m trigger
 
 
 def current_weights() -> Optional[dict]:
@@ -294,6 +306,15 @@ def inst_text(inst: dict) -> str:
     return f"{inst['key']} {inst['label']} {inst.get('host') or ''}"
 
 
+def fee_of(inst: Optional[dict], acc: Optional[dict] = None) -> float:
+    """Per-side fee % used for this instrument: its Setup fee, else a typical cost for its market, else the account's."""
+    acc = acc or get_account()
+    if not inst:
+        return float(acc["feePct"])
+    spec = spec_of(inst)
+    return default_fee(inst_text(inst), spec, float(acc["feePct"]))
+
+
 # ---------- plan cache: the dashboard polls every 5 s and the feed refreshes every 5 s; the engine only needs to
 # run again when candles, order flow or a setting actually changed.
 _plan_cache: dict[int, tuple[str, float, dict]] = {}
@@ -303,7 +324,8 @@ PLAN_TTL_S = 30
 
 def _plan_key(inst: dict, candles: list[dict], acc: dict, spec: dict, book: Optional[dict], flow: Optional[dict],
               gopts: dict) -> str:
-    cfg = json.dumps([acc.get("minRR"), acc.get("feePct"), spec, asdict(current_settings()), current_weights(), gopts],
+    cfg = json.dumps([acc.get("minRR"), acc.get("feePct"), acc.get("engine"), roles_of(acc), acc.get("planMinTfSec"), spec,
+                      asdict(current_settings()), current_weights(), gopts],
                      sort_keys=True, default=str)
     return f"{candles[-1]['t']}|{candles[-1]['c']}|{len(candles)}|{(book or {}).get('t')}|{(flow or {}).get('t')}|{hash(cfg)}"
 
@@ -315,7 +337,39 @@ def _normal_spread(inst: dict, spec: dict, book: Optional[dict], flow: Optional[
     return float(f"{pct * abs(price) / 100:.2g}") if pct and price else None
 
 
+def plan_input(inst: dict, candles: list[dict], acc: dict) -> tuple[list[dict], int]:
+    """Plans run on CLOSED candles of at least planMinTfSec: 1-minute candles (e.g. built by the extension) are
+    resampled to 5-minute ones and the forming bucket is left out, so the plan only changes when a candle closes."""
+    base = inst["candle_sec"]
+    floor = int(acc.get("planMinTfSec") or base)
+    if floor > base and floor % base == 0:
+        return closed_resample(candles, base, floor), floor
+    return candles, base
+
+
+def roles_of(acc: dict) -> dict:
+    return {"bias": acc.get("tfBias"), "levels": acc.get("tfLevels"), "confirm": acc.get("tfConfirm"),
+            "entry": acc.get("tfEntry")}
+
+
+def engine_plan(inst: dict, candles: list[dict], acc: dict, book, flow, fee: float, gopts: dict) -> dict:
+    """One plan from the engine selected in Account settings. Top-down reads raw base candles (it resamples per role
+    and drops forming candles itself); classic reads closed plan-timeframe candles."""
+    if acc.get("engine", "topdown") == "topdown":
+        gopts = {"stopMode": acc.get("topdownStop", "swing"), **gopts}
+        p = build_topdown(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), book, flow=flow,
+                          weights=current_weights(), fee_pct=fee, guard=gopts, roles=roles_of(acc), now_ms=now_ms())
+        return p
+    cs, plan_sec = plan_input(inst, candles, acc)
+    p = build_plan(cs, plan_sec, current_settings(), float(acc["minRR"]), book, flow=flow,
+                   weights=current_weights(), fee_pct=fee, guard=gopts)
+    p["planSec"] = plan_sec
+    return p
+
+
 def core_plan(inst: dict, candles: list[dict], acc: dict) -> dict:
+    if not candles:
+        return build_plan([], inst["candle_sec"], current_settings())
     spec = spec_of(inst)
     book = latest_book(inst["id"])
     flow = orderflow.for_instrument(inst, spec)
@@ -327,9 +381,7 @@ def core_plan(inst: dict, candles: list[dict], acc: dict) -> dict:
         hit = _plan_cache.get(inst["id"])
         if hit and hit[0] == key and time.time() - hit[1] < PLAN_TTL_S:
             return copy.deepcopy(hit[2])
-    fee = spec.get("feePct")
-    p = build_plan(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), book, flow=flow,
-                   weights=current_weights(), fee_pct=float(fee if fee is not None else acc["feePct"]), guard=gopts)
+    p = engine_plan(inst, candles, acc, book, flow, fee_of(inst, acc), gopts)
     with _plan_lock:
         _plan_cache[inst["id"]] = (key, time.time(), p)
     return copy.deepcopy(p)
@@ -471,7 +523,7 @@ def update_plan_journal(inst: dict, candles: list[dict], plan: dict) -> None:
     # Log the engine's own verdict, not the evidence-adjusted one, so a band that was paused keeps being measured.
     raw = plan.get("rawVerdict", plan["verdict"])
     if op is None and raw in ("TAKE", "CONSIDER") and plan["t"]:
-        db.add_plan(inst["id"], {**plan, "verdict": raw})
+        db.add_plan(inst["id"], {**plan, "verdict": raw, "t": candles[-1]["t"] if candles else plan["t"]})
 
 
 def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
@@ -484,21 +536,25 @@ def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
         gopts = opts_for(inst_text(inst), spec, acc, _normal_spread(inst, spec, latest_book(inst["id"]), None,
                                                                      candles[-1]["c"]))
         gopts["stopBufferAtr"] = adapt.parse(effective_variant(inst["id"], acc))[0]
-        fee = spec.get("feePct")
-        fee = float(fee if fee is not None else acc["feePct"])
+        fee = fee_of(inst, acc)
         flow = orderflow.for_instrument(inst, spec)
 
         def plan_for(b: float) -> dict:
             if abs(b - gopts["stopBufferAtr"]) < 1e-9:
                 return {**p, "verdict": p.get("rawVerdict", p["verdict"])}
-            return build_plan(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), latest_book(inst["id"]),
-                              flow=flow, weights=current_weights(), fee_pct=fee, guard={**gopts, "stopBufferAtr": b})
+            return engine_plan(inst, candles, acc, latest_book(inst["id"]), flow, fee, {**gopts, "stopBufferAtr": b})
 
         # Conditions a trader following any variant would respect: news blackout and a blown-out spread.
         live_ok = not (p.get("news") or {}).get("blackout") and not any(b.startswith("spread is") for b in p["blockers"])
         probe = core_plan(inst, candles, acc)  # hard gates only (no score cut-off, no evidence/headwind overrides)
+        wide = None
+        if acc.get("engine", "topdown") == "topdown":
+            wide = engine_plan(inst, candles, {**acc, "topdownStop": "structure"}, latest_book(inst["id"]), flow, fee,
+                               dict(gopts))
+            wide = {**wide, "verdict": wide.get("rawVerdict", wide["verdict"])}
         res = forward.step(inst, candles, now_ms(), plan_for, fee, live_ok, probe=probe,
-                           probe_buffer=gopts["stopBufferAtr"])
+                           probe_buffer=gopts["stopBufferAtr"], wide=wide,
+                           wide_exits=adapt.parse(effective_variant(inst["id"], acc))[1])
         if res["closed"]:  # new live evidence: learn from it straight away
             adapt.update(current_variant, base_weights())
     except Exception as e:  # the forward test must never break live analysis
@@ -515,9 +571,26 @@ def current_variant(instrument_id: int) -> str:
     return forward.vkey(b, acc.get("exitStyle", "managed"))
 
 
+def load_candles(instrument_id: int, limit: int = None) -> list[dict]:
+    """Stored candles with bad readings removed. Candles proven bad (judged on both neighbours) are also deleted
+    from the database so charts and every other consumer stop seeing them."""
+    raw = db.get_candles(instrument_id, limit or ANALYSIS_CANDLES)
+    cs, dropped, _ = clean_candles(raw)
+    settled = [t for t in dropped if raw and t < raw[-1 - min(CLEAN_WIN, len(raw) - 1)]["t"]]
+    if settled:
+        db.delete_candles(instrument_id, settled)
+    return cs
+
+
+def stable_view(inst: dict, candles: list[dict], p: dict, commit: bool) -> dict:
+    acc = get_account()
+    return stability.apply(inst["id"], p, candles, int(p.get("planSec") or inst["candle_sec"]),
+                           int(acc.get("confirmCandles") or 1), commit, now_ms())
+
+
 def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
     inst = db.get_instrument(instrument_id)
-    candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    candles = load_candles(instrument_id)
     a = analyze(candles[-2000:], current_settings())
     db.update_latest(instrument_id, a["price"], a["action"], a["score"])
     if a["action"] != "WAIT" and candles and db.last_signal_action(instrument_id) != a["action"]:
@@ -525,8 +598,9 @@ def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
     out = {"signal": a, "plan": None}
     if with_plan and inst and candles:
         p = make_plan(inst, candles)
-        update_plan_journal(inst, candles, p)
+        update_plan_journal(inst, candles, p)   # the engine's raw read is what gets measured ...
         run_forward(inst, candles, p)
+        p = stable_view(inst, candles, p, commit=True)   # ... the confirmed, locked view is what you see
         db.update_plan_summary(instrument_id, p)
         out["plan"] = p
     return out
@@ -543,16 +617,87 @@ def ingest(req: IngestRequest):
     iid = db.upsert_instrument(req.key, req.label or req.host, req.host, req.url, req.candleSec)
     if req.reset:
         db.clear_candles(iid)
+        stability.clear(iid)
+        _rejected.pop(iid, None)
+    rejected = 0
     if req.candles:
-        db.add_candles(iid, [c.model_dump() for c in req.candles])
+        incoming = [c.model_dump() for c in req.candles]
+        ok, rej = filter_incoming(incoming, [c["c"] for c in db.get_candles(iid, 50)])
+        ok += _accept_shift(iid, rej)
+        rejected = len(incoming) - len(ok)
+        if ok:
+            db.add_candles(iid, ok)
     r = _refresh(iid)
     p = r["plan"]
+    inst = db.get_instrument(iid)
     return {
         "instrumentId": iid,
         "action": r["signal"]["action"],
         "score": r["signal"]["score"],
-        "plan": p and {k: p[k] for k in ("verdict", "direction", "score", "headline", "entry", "stop", "target", "rr")},
+        "rejected": rejected,
+        "plan": p and {k: p.get(k) for k in ("verdict", "direction", "score", "headline", "entry", "limitEntry", "stop",
+                                             "tp1", "tp2", "target", "rr", "lock", "fresh", "planSec", "adaptive",
+                                             "engine", "roles", "stage", "exitRules")},
+        "size": plan_size(inst, p) if p else None,
     }
+
+
+_rejected: dict[int, list[dict]] = {}
+
+
+def _accept_shift(iid: int, rej: list[dict]) -> list[dict]:
+    """Rejected candles that keep agreeing with each other for 3 candles in a row are a real move (or a changed
+    instrument), not a bad reading: accept them."""
+    buf = (_rejected.get(iid) or []) + [c for c in rej if c.get("c")]
+    buf = buf[-5:]
+    _rejected[iid] = buf
+    if len(buf) >= 3:
+        last = buf[-3:]
+        ref = statistics.median(c["c"] for c in last)
+        if all(abs(c["c"] / ref - 1) <= 0.02 for c in last):
+            _rejected[iid] = []
+            return last
+    return []
+
+
+def contract_hint(inst: dict, spec: dict) -> Optional[dict]:
+    """Standard-lot size for common CFDs when the instrument spec hasn't been set (lot 1, point value 1)."""
+    if float(spec.get("lotSize") or 1) != 1 or float(spec.get("multiplier") or 1) != 1:
+        return None
+    up = inst_text(inst).upper().replace("/", "").replace(" ", "")
+    if "XAU" in up or "GOLD" in up:
+        return {"units": 100, "unit": "oz", "name": "standard lot"}
+    if "XAG" in up or "SILVER" in up:
+        return {"units": 5000, "unit": "oz", "name": "standard lot"}
+    import re as _re
+    for tok in _re.findall(r"[A-Z]{6}", up):
+        if tok[:3] in econcal.ALL_CURRENCIES and tok[3:] in econcal.ALL_CURRENCIES:
+            return {"units": 100_000, "unit": "units", "name": "standard lot"}
+    return None
+
+
+def plan_size(inst: dict, p: dict) -> Optional[dict]:
+    """Position size for the plan on screen, with your account's risk rules (same as the Size panel)."""
+    if not p.get("direction") or p.get("entry") is None or p.get("stop") is None:
+        return None
+    if p.get("verdict") not in ("TAKE", "CONSIDER") and (p.get("lock") or {}).get("status") != "confirming":
+        return None
+    try:
+        res = size(SizeRequest(instrumentId=inst["id"], direction=p["direction"], entry=p["entry"], stop=p["stop"],
+                               targets=[x for x in (p.get("tp1"), p.get("tp2")) if x is not None] or [p.get("target")],
+                               planVerdict=p["verdict"] if p.get("verdict") != "WAIT" else None))
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    hint = contract_hint(inst, spec_of(inst))
+    keep = ("ok", "error", "qty", "lots", "lotSize", "riskAmount", "riskPctUsed", "notional", "allowed", "blockers", "notes")
+    out = {k: res.get(k) for k in keep}
+    out["blockers"] = (res.get("blockers") or [])[:3]
+    out["notes"] = ((res.get("warnings") or []) + (res.get("notes") or []))[:4]
+    out["currency"] = get_account().get("currency")
+    if hint and res.get("qty"):
+        out["stdLots"] = res["qty"] / hint["units"]
+        out["contract"] = hint
+    return out
 
 
 @app.post("/api/orderbook")
@@ -656,14 +801,14 @@ def instruments():
 def instrument_detail(instrument_id: int, limit: int = Query(300, ge=10, le=2000)):
     inst = _require(instrument_id)
     s = current_settings()
-    all_candles = db.get_candles(instrument_id, ANALYSIS_CANDLES)
+    all_candles = load_candles(instrument_id)
     candles = all_candles[-2000:]
     series = compute_series(candles, s)
     a = analyze(candles, s, series)
     series["action"] = [score_at(i, series, s)[2] for i in range(len(candles))]
     series["relVol"] = rel_volume_series(candles)
     tail = {k: v[-limit:] for k, v in series.items()}
-    plan = make_plan(inst, all_candles) if all_candles else None
+    plan = stable_view(inst, all_candles, make_plan(inst, all_candles), commit=False) if all_candles else None
     return {
         "instrument": {**inst, "spec": spec_of(inst)},
         "analysis": a,
@@ -818,7 +963,8 @@ def size(req: SizeRequest):
         gate_reasons.append("The analysis engine does not support this trade (verdict: NO TRADE).")
     risk_pct = (req.riskPct if req.riskPct is not None else float(acc["riskPct"])) * mult
     risk_pct = min(risk_pct, max(0.0, desk["remainingDailyLoss"] / acc["balance"] * 100) if acc["balance"] else risk_pct)
-    res = position_size(acc, spec_of(inst), req.direction, req.entry, req.stop, req.targets, risk_pct)
+    res = position_size(acc, {**spec_of(inst), "feePct": fee_of(inst, acc)} if inst else spec_of(inst),
+                        req.direction, req.entry, req.stop, req.targets, risk_pct)
     notes = [n for n in [gate_reasons_soft, coaching if not gate_reasons else None] if n]
     label = inst["label"] if inst else None
     if label and res.get("ok") and res.get("riskAmount"):
@@ -898,8 +1044,7 @@ def close_trade(trade_id: int, body: TradeClose):
     d = 1 if tr["direction"] == "LONG" else -1
     acc = get_account()
     inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
-    fee_pct = spec_of(inst)["feePct"]
-    fee_pct = float(fee_pct if fee_pct is not None else acc["feePct"]) / 100
+    fee_pct = fee_of(inst, acc) / 100
     gross = (body.exit - tr["entry"]) * d * tr["qty"] * tr["multiplier"]
     fees = (tr["entry"] + body.exit) * tr["qty"] * tr["multiplier"] * fee_pct
     pnl = gross - fees
@@ -1083,6 +1228,241 @@ def invest_delete(symbol: str):
     if not db.delete_stock(_norm_symbol(symbol)):
         raise HTTPException(404, "Not found")
     return {"ok": True}
+
+
+# ---------- Indian options (Upstox): chart direction -> option chain -> theta / expiry -> the contract to trade
+OPT_INDICES = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]
+
+
+def _opt_master() -> list[dict]:
+    rows = list(marketdata.upstox_master_cached("NSE"))
+    try:
+        rows += marketdata.upstox_master_cached("BSE")
+    except Exception:  # BSE master unavailable: NSE options still work
+        pass
+    return rows
+
+
+def _opt_meta(symbol: str) -> dict:
+    try:
+        meta = opt.lot_and_expiries(_opt_master(), symbol, now_ms())
+    except Exception as e:
+        raise HTTPException(502, f"Upstox instrument list: {e}")
+    if not meta["ok"]:
+        raise HTTPException(404, meta["error"])
+    return meta
+
+
+@app.get("/api/options/symbols")
+def options_symbols():
+    try:
+        rows = _opt_master()
+    except Exception as e:
+        raise HTTPException(502, f"Upstox instrument list: {e}")
+    syms = {(r.get("underlying_symbol") or "").upper(): r.get("underlying_type") for r in rows
+            if r.get("instrument_type") in ("CE", "PE") and r.get("underlying_symbol")}
+    idx = [x for x in OPT_INDICES if x in syms]
+    stocks = sorted(k for k, v in syms.items() if v == "EQUITY")
+    return {"indices": idx, "stocks": stocks, "tokenSet": bool(os.environ.get("UPSTOX_ACCESS_TOKEN"))}
+
+
+@app.get("/api/options/{symbol}/expiries")
+def options_expiries(symbol: str):
+    return _opt_meta(symbol)
+
+
+def _opt_underlying(meta: dict, symbol: str) -> dict:
+    """The underlying as a normal live instrument (1m Upstox candles, auto-updated), so it gets the full top-down
+    plan, the stability lock and the live forward test like any other market."""
+    key = f"upstox:{meta['underlyingKey'].upper()}|60"
+    inst = next((i for i in db.list_instruments() if i["key"] == key), None)
+    if inst is None:
+        history_fetch(HistoryFetch(source="upstox", symbol=meta["underlyingKey"], candleSec=60, days=25,
+                                   label=f"{symbol} (options underlying)"))
+        inst = next(i for i in db.list_instruments() if i["key"] == key)
+    return inst
+
+
+def _iv_history(symbol: str, atm_iv: Optional[float]) -> list[float]:
+    h = db.kv_get(f"ivhist:{symbol}") or {}
+    if atm_iv:
+        h[datetime.now(opt.IST).strftime("%Y-%m-%d")] = atm_iv
+        h = dict(sorted(h.items())[-260:])
+        db.kv_set(f"ivhist:{symbol}", h)
+    return list(h.values())
+
+
+@app.get("/api/options/{symbol}")
+def options_analysis(symbol: str, expiry: Optional[str] = None):
+    sym = symbol.strip().upper()
+    meta = _opt_meta(sym)
+    if not meta["expiries"]:
+        raise HTTPException(404, "No upcoming expiries")
+    ex = next((e for e in meta["expiries"] if e["date"] == expiry), None) or meta["expiries"][0]
+    now = now_ms()
+    acc = get_account()
+    try:
+        inst = _opt_underlying(meta, sym)
+    except HTTPException as e:
+        raise HTTPException(e.status_code, f"Underlying candles: {e.detail}")
+    candles = load_candles(inst["id"])
+    if not candles:
+        raise HTTPException(502, "No candles for the underlying yet")
+    p = stable_view(inst, candles, make_plan(inst, candles), commit=False)
+    spot_chart = candles[-1]["c"]
+
+    # Chart patterns on closed 15m and 1h candles.
+    pats = []
+    for tf, lab in ((900, "15m"), (3600, "1h")):
+        pats += patterns.detect(closed_resample(candles, inst["candle_sec"], tf), lab)["patterns"]
+    conf = [x for x in pats if x["status"] == "confirmed" and x["dir"]]
+    pat_bias = None
+    if conf:
+        b = sum(1 if x["dir"] == "bull" else -1 for x in conf)
+        pat_bias = "bull" if b > 0 else "bear" if b < 0 else None
+
+    # Option chain: the NSE website (no account needed), else Upstox when a token is set.
+    chain, chain_err, chain_src, chain_ts = None, None, None, None
+    errs = []
+    for src in ("nse", "upstox"):
+        if src == "upstox" and not os.environ.get("UPSTOX_ACCESS_TOKEN"):
+            continue
+        try:
+            if src == "nse":
+                rows, spot, chain_ts = opt.parse_nse_chain(
+                    marketdata.nse_option_chain(sym, ex["date"], meta["underlyingType"] == "INDEX"), ex["date"])
+            else:
+                rows, spot = opt.parse_upstox_chain(marketdata.upstox_option_chain(meta["underlyingKey"], ex["date"]))
+            chain = opt.analyze_chain(rows, spot or spot_chart, ex["t"], now)
+            if chain.get("ok"):
+                chain_src = src
+                break
+            errs.append(f"{src}: {chain.get('error')}")
+            chain = None
+        except Exception as e:
+            errs.append(f"{src}: {e}")
+    if chain is None:
+        chain_err = "; ".join(errs) or "no option-chain source available"
+    spot = chain["spot"] if chain else spot_chart
+    rv = opt.realised_vol(candles, inst["candle_sec"])
+    ivr = opt.iv_regime(chain and chain.get("atmIv"), rv, _iv_history(sym, chain and chain.get("atmIv")))
+
+    # Theta / expiry: the ATM contract (or the recommended one), with the live IV or, without a chain, realised vol.
+    dte = (ex["t"] - now) / opt.DAY_MS
+    step = min((abs(a["strike"] - b["strike"]) for a, b in zip(chain["rows"], chain["rows"][1:])), default=50) \
+        if chain else 50
+    atm_k = chain["atmStrike"] if chain else round(spot / step) * step
+    iv_for = (chain and chain.get("atmIv")) or rv or 0.15
+    direction = p.get("direction") if p.get("verdict") in ("TAKE", "CONSIDER") else None
+    kind = "PE" if direction == "SHORT" else "CE"
+
+    # Fundamentals for stock options (from Investing mode).
+    fund = None
+    if meta["underlyingType"] == "EQUITY":
+        st = db.get_stock(f"{sym}.NS") or db.get_stock(sym)
+        if st:
+            a = fa.analyze_stock(st["years"], st["price"], invest_settings(), bool(st["is_financial"]), st["history"])
+            fund = {"symbol": st["symbol"], "verdict": a["verdict"], "quality": a["qualityScore"],
+                    "valuation": a["valuation"], "updated": st.get("updated_at")}
+        else:
+            fund = {"symbol": f"{sym}.NS", "verdict": None,
+                    "note": f"Not analysed yet: open Investing and fetch {sym}.NS for the fundamentals check."}
+
+    rec = None
+    if chain:
+        risk_amt = float(acc.get("balance") or 0) * float(acc.get("riskPct") or 0) / 100 or None
+        eta = None
+        a1 = (p.get("exitRules") or {}).get("atrEntry")
+        if direction and p.get("target") is not None and a1:
+            # Rough time to target: covering D ATRs of 1m candles takes about D² / 2 minutes, clamped to 15 min-3 days.
+            eta = min(3 * 375, max(15, (abs(p["target"] - p["entry"]) / a1) ** 2 / 2))
+        rec = opt.recommend(direction, {"entry": p.get("entry"), "stop": p.get("stop"), "target": p.get("target"),
+                                        "tp1": p.get("tp1"), "etaMin": eta}, chain, ex["t"], now,
+                            meta["lotSize"], risk_amt, ivr)
+        k_theta = rec["legs"][0]["strike"] if rec.get("legs") else atm_k
+        iv_theta = rec["legs"][0]["iv"] if rec.get("legs") else iv_for
+    else:
+        k_theta, iv_theta = atm_k, iv_for
+    decay = opt.theta_profile(spot, k_theta, kind, iv_theta, ex["t"], now)
+
+    # The checklist an options desk runs before the order.
+    checks = []
+
+    def chk(label, ok, detail, hard=False):
+        checks.append({"label": label, "ok": ok, "detail": detail, "hard": hard})
+
+    dir_word = {"LONG": "bull", "SHORT": "bear"}.get(direction or "", None)
+    chk("Chart setup (top-down: 4h bias → 15m level → 5m confirm → 1m entry)", direction is not None,
+        f"{p['verdict']}{' ' + p['direction'] if p.get('direction') else ''}: {p.get('headline', '')[:160]}", hard=True)
+    chk("Chart patterns don't contradict", None if not conf else (pat_bias in (None, dir_word) if dir_word else None),
+        "; ".join(f"{x['name']} {x['tf']} ({x['status']})" for x in pats[:5]) or "no clear pattern")
+    if chain:
+        chk("Option chain agrees (writers' positioning)",
+            None if chain["sentiment"] == "neutral" or not dir_word else chain["sentiment"] == dir_word,
+            f"{chain['sentiment']}: " + ("; ".join(chain["notes"]) or "no strong positioning"))
+        wall = chain.get("callWall") if direction == "LONG" else chain.get("putWall") if direction == "SHORT" else None
+        if wall and p.get("target") is not None:
+            d = 1 if direction == "LONG" else -1
+            room = (wall - spot) * d > 0 and (p["target"] - wall) * d > 0
+            chk("No OI wall between price and the target", not room,
+                f"{'call' if d > 0 else 'put'} wall {wall:g} {'blocks' if room else 'is beyond'} the target {p['target']:.6g}")
+        chk("IV suits the trade", ivr["state"] != "expensive" or (rec or {}).get("structure") == "debit spread",
+            f"ATM IV {100 * (ivr['atmIv'] or 0):.1f}%" + (f", {ivr['ivToRv']:.2f}× realised" if ivr["ivToRv"] else "")
+            + (f", IV rank {ivr['ivRank']:.0f}" if ivr["ivRank"] is not None else "") + f": {ivr['state']}")
+        if rec and rec.get("rr") is not None:
+            chk("Option reward/risk after theta ≥ 1.5", rec["rr"] >= 1.5, f"{rec['rr']:.2f}:1 on premium", hard=True)
+    chk("Enough time to expiry", dte >= 1 or (direction is not None and dte > 0.1),
+        f"{dte:.1f} days to {ex['date']}{' (weekly)' if ex['weekly'] else ''}")
+    if fund is not None:
+        chk("Fundamentals (stock options)", None if not fund.get("verdict") else
+            (fund["verdict"] != "AVOID" if direction == "LONG" else True), fund.get("verdict") or fund.get("note"))
+    vol_note = None
+    if meta["underlyingType"] == "INDEX":
+        vol_note = "Index candles carry no volume; option-chain volume and OI stand in for it."
+    if chain and chain.get("pcrVolume") is not None:
+        chk("Options volume", True, f"put/call volume ratio {chain['pcrVolume']:.2f}")
+
+    hard_fail = any(c["hard"] and c["ok"] is False for c in checks)
+    conflicts = sum(1 for c in checks if not c["hard"] and c["ok"] is False)
+    if not chain:
+        verdict = "CHART ONLY"
+        head = f"Chart: {p.get('headline', '')}. Option chain unavailable ({chain_err})."
+    elif hard_fail or direction is None:
+        verdict = "NO TRADE"
+        head = (rec or {}).get("why", [""])[0] if direction is None else \
+            "The chart setup is there, but the option doesn't pay enough after theta."
+    elif conflicts >= 2:
+        verdict = "WAIT"
+        head = f"{direction} on the chart, but {conflicts} option-side checks disagree. Wait for them to line up."
+    else:
+        verdict = "TRADE"
+        lg = rec["legs"]
+        head = (f"{rec['structure'].upper()}: " + " / ".join(f"{x['action']} {sym} {x['strike']:g} {x['kind']}" for x in lg)
+                + f" ({ex['date']}) · {rec['lots'] or 0} lot(s) of {meta['lotSize']}")
+    if chain:
+        db.kv_set(f"ivlast:{sym}", {"t": now, "iv": chain.get("atmIv")})
+    return {
+        "symbol": sym, "verdict": verdict, "headline": head, "expiry": ex, "expiries": meta["expiries"],
+        "lotSize": meta["lotSize"], "underlyingType": meta["underlyingType"], "instrumentId": inst["id"],
+        "spot": spot, "plan": {k: p.get(k) for k in ("verdict", "direction", "score", "headline", "entry", "stop",
+                                                    "tp1", "tp2", "target", "rr", "roles", "stage", "lock",
+                                                    "exitRules", "warnings")},
+        "patterns": pats, "patternBias": pat_bias, "chain": chain and {k: v for k, v in chain.items() if k != "rows"},
+        "chainRows": chain and _chain_window(chain), "chainError": chain_err, "iv": ivr, "recommendation": rec,
+        "decay": decay, "decayFor": {"strike": k_theta, "kind": kind, "iv": iv_theta,
+                                     "ivSource": "live" if chain else "realised volatility (no live chain)"},
+        "expiryNotes": opt.expiry_notes(dte, now, ex["t"]), "checks": checks, "fundamentals": fund,
+        "volumeNote": vol_note, "tokenSet": bool(os.environ.get("UPSTOX_ACCESS_TOKEN")),
+        "chainSource": chain_src, "chainTime": chain_ts,
+    }
+
+
+def _chain_window(chain: dict, n: int = 10) -> list[dict]:
+    rows = chain["rows"]
+    i = next((j for j, r in enumerate(rows) if r["strike"] == chain["atmStrike"]), 0)
+    keep = ("ltp", "oi", "prevOi", "volume", "ivDec", "bid", "ask")
+    return [{"strike": r["strike"], "ce": {k: r["ce"].get(k) for k in keep}, "pe": {k: r["pe"].get(k) for k in keep}}
+            for r in rows[max(0, i - n): i + n + 1]]
 
 
 # ---------- historical candles from free sources ----------
@@ -1284,8 +1664,7 @@ def validation_run(body: ValidationRun):
                 progress(done[0], total, "rebuilding plans")
 
         for inst, cs in loaded:
-            fee = spec_of(inst)["feePct"]
-            fee = float(fee if fee is not None else acc["feePct"])
+            fee = fee_of(inst, acc)
             gopts = opts_for(inst_text(inst), spec_of(inst), acc)
             cands = validate.collect(cs, inst["candle_sec"], s, min_rr, body.evals, body.step, fee, body.slippagePct,
                                      tick=tick, guard=gopts, exits=body.exits)

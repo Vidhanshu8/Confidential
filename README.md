@@ -68,7 +68,17 @@ Open http://localhost:4300
 2. Open your trading page and reload it. In the extension popup, check that the backend URL is `http://localhost:8000` and the dashboard URL is `http://localhost:4300`.
 3. In the panel: **Pick price** → click the live price. Optional: **Add volume** (click the volume figure, cumulative
    or per-bar), and **Add order book** (click the bids list, then the asks list).
-4. The panel shows the deep-analysis verdict once enough candles exist; the dashboard shows the full plan.
+4. The panel leads with the **trade plan**: verdict, entry, stop-loss, target (TP1/TP2) and the **position size** from
+   your account's risk rules, in units and, for gold / silver / FX pairs without a Setup, standard lots (100 oz,
+   5,000 oz, 100,000 units). Set your balance, risk % and leverage on *Account & Risk*, and for broker lots the lot
+   size / point value in the instrument's *Setup*. The quick indicator read is folded away: it changes every candle
+   and is not a trade signal. Badge and desktop alerts follow the plan (a newly confirmed setup, or its end), never
+   single candles.
+5. Bad readings are filtered. A price far from the current one (another quote shown for a moment, the day's change
+   such as "-17.09") is ignored unless it repeats on 3 readings in a row. The backend drops or clips candles that
+   don't fit their neighbours, and rejects grossly wrong incoming ones. Syncs are sent in order, so a history reset
+   can't be overtaken by a stray candle. Plans whose stop is more than 10× ATR (or 25 % of price) away are blocked as
+   "levels look wrong".
 
 To try it without a platform, open `extension/demo/demo.html` (simulated price, volume and order book). For `file://`
 pages enable **Allow access to file URLs** on the extension's details page.
@@ -126,6 +136,50 @@ Most platforms and TradingView (*Export chart data*) produce a compatible file. 
 Use the smallest timeframe you trade (e.g. 1m or 5m). Higher timeframes are built from it, and each timeframe needs about 30 candles.
 
 ## Trading mode: how a plan is built
+
+**Top-down engine (default).** Each timeframe has one job, and all of them use closed candles only:
+
+| Role | Default | What it decides |
+|---|---|---|
+| Bias | 4h | Which side to trade: structure + EMA trend. Neutral means no trade. With fewer than 30 closed 4h candles it reads 1h and says so. |
+| Levels | 15m | Where to trade: price must tap a 15m order block / FVG in the bias direction, or sweep 15m liquidity or a key level (PDL/PDH, Asia range, PWL/PWH). Targets are the opposite 15m/4h liquidity. |
+| Confirmation | 5m | A 5m CHoCH / BOS in the bias direction **after** that tap or sweep: the level held. |
+| Entry | 1m | After the 5m break, a pullback (into the 5m FVG/OB, or a 1m counter-move) and a 1m break back in the bias direction. |
+
+The panel shows this as a ladder (✓ done, … waiting, ○ not reached yet). While any rung is waiting the verdict is
+WAIT, and you are not in a trade, so waiting on the 5m cannot cost you anything. Once you are in, the **exits run on
+1m**, so a sudden reversal gets you out before the full stop:
+
+* a 1m candle **closes** through the pullback low (longs) / high (shorts) the entry came from (at least 1 ATR from
+  entry, so normal 1m noise doesn't trigger it). A wick alone does not count.
+* a 1m **crash candle**: a candle of 2.5× ATR or more that closes against you.
+* an opposite **5m CHoCH**.
+* the hard stop, beyond the 15m tap/sweep extreme plus a hunt-proof buffer.
+
+Any of these shows **EXIT NOW** on the dashboard and the extension (red badge and notification). The live forward test
+applies the same exits to its shadow trades, so the Live test page measures them. Set the four timeframes, or switch
+back to the *Classic* engine, in *Account → Manipulation guards & exits*. The Scanner (1h Yahoo data) and the Lab
+always use the classic engine.
+
+**Stop and targets (top-down).** By default the stop sits just beyond the **1m pullback swing** the entry came
+from (*Stop placement: 1m pullback swing*), at least 1 ATR from entry, plus a buffer of 0.3 × the 5m ATR. That's
+about a third of the risk of a stop beyond the 15m sweep, so a bigger position for the same money, but it gets hit
+more often. The 15m extreme is still where the *idea* dies: after a 1m stop-out you can re-enter on a new trigger.
+TP1 is the nearest liquidity (take partials). TP2 is the next **external** pool: the 15m range extreme, 4h
+liquidity, or the previous day's / week's high or low. The Live test shadow-trades every setup with both stops
+("Stop placement" table), so live results decide which one pays. A choppy 5m lowers the score but no longer blocks
+a setup (a sweep-and-reverse always looks choppy). Major FX pairs are never blocked as "thin" because a free 1m feed
+gives one price per candle; you get a note to use a broker feed instead.
+
+**Stable signals (classic engine).** Plans run on closed candles of at least 5 minutes (*Plan timeframe at least*). Extension
+1-minute candles are combined and the forming candle is ignored, so a plan can only change when a candle closes. A new
+TAKE / CONSIDER must survive 2 candle closes (*Confirm a new setup over closes*) before it is shown; until then it
+shows as *Forming 1/2*. Once shown, the setup and its levels are **locked**. The lock ends on the stop, the target, an
+opposite CHoCH, an opposite TAKE, or 20 candles without either. A dip in score or one candle reading differently
+does not end it; the panel shows that fresh read next to the locked setup. A plan also needs a higher-timeframe view:
+with only base-timeframe data it says how many more candles are needed. Instruments without a fee in *Setup* are
+charged a typical cost for their market (gold 0.006 %, silver 0.02 %, FX 0.005 %, crypto 0.075 %, Indian stocks
+0.03 %, Indian indices 0.01 % per side) instead of the account default.
 
 1. **Multi-timeframe read** (1m, 5m, 15m, 1h, 4h, 1D as far as your data allows): structure (BOS / CHoCH), EMA trend,
    RSI, relative volume, premium/discount per timeframe.
@@ -294,6 +348,43 @@ The **weekly review** (top of *Journal*, with ← → to move between weeks) bre
 instrument and emotion. It lists every rule break (broke plan, engine said NO TRADE, revenge, size-up, overtrading,
 traded around a high-impact release, traded while tilted, logged mistakes), compares clean trades with rule-breaking
 ones, and names the one thing to fix next week.
+
+## Options (India)
+
+*Options (India)* in the nav covers NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX, BANKEX and every NSE stock with
+options. The **chart decides whether and which way**; the option chain, IV, theta and expiry decide **which contract**.
+
+* **Underlying.** The index or stock is loaded as a normal live instrument (1m Upstox candles, no token needed), so it
+  gets the full top-down plan (4h → 15m → 5m → 1m), the setup lock, and the live test. Chart patterns are read on
+  closed 15m and 1h candles: double top / bottom, head & shoulders and inverse, ascending / descending / symmetrical
+  triangles, flags, and range breakouts on volume. Only a pattern that has *closed* through its trigger line counts.
+* **Option chain** from the **NSE website** (the public option chain, no account needed). If NSE refuses (it blocks
+  automated traffic at times) and `UPSTOX_ACCESS_TOKEN` is set, Upstox is used instead. The page reads:
+  * PCR (OI and volume), max pain, and the call and put **OI walls**.
+  * Fresh writing near the money (put writing = support, call writing = resistance).
+  * Build-up at the ATM strike (long / short build-up, short covering, long unwinding).
+  * ATM IV, put/call skew, and the expected move priced by the ATM straddle.
+* **IV.** Cheap / normal / expensive versus the underlying's realised volatility (IV ÷ realised), and IV rank once
+  20 days of ATM IV are stored.
+* **Theta & expiry.** A table of the contract's premium at every remaining session close and through expiry day
+  (09:15 → 15:20) if price and IV stay put, so you can see decay accelerate. Notes cover slow decay with 5+ days left,
+  accelerating decay at 2–4 days, expiry-day gamma, OTM options heading to zero, not holding bought OTM options past
+  13:30 on expiry day, and the weekend theta on Friday. Expiries are taken as 15:30 IST, when trading stops.
+* **The trade.**
+  * With a TAKE/CONSIDER on the chart and normal or cheap IV, it suggests buying a ~0.6-delta (slightly in-the-money)
+    option. With expensive IV or one day left, it suggests a **debit spread** instead: sell the strike at the chart
+    target, or at the OI wall if that comes first.
+  * The premium stop and target are the option's value when the *underlying* reaches the chart's stop and target,
+    after the theta paid while waiting. Lots are sized to your per-trade risk.
+  * Also shown: breakeven at expiry, theta in ₹ per lot per day, and max loss and max profit.
+* **Checklist.**
+  * The chart setup and premium reward/risk ≥ 1.5 after theta are required.
+  * Also checked: patterns don't contradict, writers' positioning agrees, no OI wall before the target, IV suits the
+    structure, enough time to expiry, and the fundamentals verdict for stock options (fetch the stock in Investing
+    first). Index candles have no volume, so options volume stands in.
+  * Two or more disagreements mean WAIT.
+
+Lot sizes and expiries come from the Upstox instrument list (public). Advice only: no orders are placed.
 
 ## Investing mode
 

@@ -7,7 +7,10 @@ const BADGE = {
   SELL: { text: 'SELL', color: '#ea4335' },
   'STRONG SELL': { text: 'SEL+', color: '#b31412' },
   WAIT: { text: '…', color: '#999999' },
+  EXIT: { text: 'EXIT', color: '#dc2626' },
 };
+
+const syncChains = new Map(); // instrument key -> promise of its last sync request
 
 async function backendUrl() {
   const { settings } = await chrome.storage.sync.get('settings');
@@ -34,8 +37,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   }
 
   // Forward candles to the Python backend. Done here (not in the page) to avoid page CORS / CSP rules.
+  // Requests are chained per instrument so a history reset can never land after the candles that follow it
+  // (that race used to leave a stray candle from the previous instrument in the backend).
   if (msg.type === 'sync') {
-    (async () => {
+    const k = (msg.payload && msg.payload.key) || '';
+    const prev = syncChains.get(k) || Promise.resolve();
+    const run = prev.then(async () => {
       try {
         const res = await fetch(`${await backendUrl()}/api/ingest`, {
           method: 'POST',
@@ -50,7 +57,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       } catch (e) {
         reply({ ok: false, error: String(e) });
       }
-    })();
+    });
+    syncChains.set(k, run);
+    run.finally(() => { if (syncChains.get(k) === run) syncChains.delete(k); });
     return true; // async reply
   }
 

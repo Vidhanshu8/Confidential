@@ -198,6 +198,14 @@ export interface Plan {
   evidence?: PlanEvidence | null;
   headwinds?: string[];
   adaptive?: { variant: string; configured: string; reason: string | null; since: number | null };
+  planSec?: number;
+  engine?: 'topdown' | 'classic';
+  stage?: 'data' | 'bias' | 'levels' | 'confirm' | 'entry' | 'ready';
+  roles?: PlanRole[];
+  exitRules?: { invalidation: number | null; atrEntry: number; entrySec: number; confirmSec: number; structure: number } | null;
+  lock?: { status: 'confirming' | 'new' | 'active' | 'stopped' | 'target' | 'invalidated' | 'expired' | 'exit'; have?: number; need?: number;
+    candles?: number; maxAge?: number; progressR?: number; reason?: string; direction?: Direction; since?: number } | null;
+  fresh?: { verdict: Verdict; direction: Direction | null; score: number; headline: string } | null;
   stopPlan?: { stop: number; structure: number; buffer: number; avoided: string[]; roundStep: number } | null;
   guards?: PlanGuards | null;
   spread?: { currentPct: number | null; normalPct: number | null; ratio: number | null; source: string; samples: number; error?: string } | null;
@@ -455,6 +463,14 @@ export interface Account {
   forwardTest: boolean;
   exitStyle: 'managed' | 'target';
   adaptive: boolean;
+  planMinTfSec: number;
+  confirmCandles: number;
+  engine: 'topdown' | 'classic';
+  tfBias: number;
+  tfLevels: number;
+  tfConfirm: number;
+  tfEntry: number;
+  topdownStop: 'swing' | 'structure';
   drawdownThrottle1Pct: number;
   drawdownThrottle2Pct: number;
   newsGate: boolean;
@@ -688,11 +704,13 @@ export interface FwdStats { closed: number; open: number; void: number; winRateP
 export interface FwdTrade { id: number; instrument_id: number; label: string; variant: string; buffer: number; exits: 'target' | 'managed';
   plan_t: number; issued_at: number; direction: Direction; verdict: Verdict; score: number; ref_price: number; entry: number | null;
   entry_t: number | null; stop: number; tp1: number | null; tp2: number | null; target: number; status: string;
-  closed_t: number | null; exit: number | null; r_gross: number | null; cost_r: number | null; r_net: number | null }
+  closed_t: number | null; exit: number | null; r_gross: number | null; cost_r: number | null; r_net: number | null;
+  exit_reason?: string | null }
 export interface ForwardResult {
   variants: string[]; overall: Record<string, FwdStats>; minTrades: number; enabled: boolean;
   perInstrument: { id: number; label: string; current: string; variants: Record<string, FwdStats>; recommendation: { variant: string | null; reason: string } }[];
   recent: FwdTrade[]; active: FwdTrade[]; probe?: FwdStats;
+  stopCompare?: { swing: FwdStats; wide: FwdStats };
 }
 export interface AdaptState {
   t: number | null; enabled: boolean; baseWeights: Record<string, number>; weights: Record<string, number> | null; probeTrades?: number;
@@ -702,3 +720,38 @@ export interface AdaptState {
   log: { t: number; instrument: string; what: string; from: string; to: string; why: string }[];
   rules?: { minSwitch: number; pSwitch: number; minProbe: number; minSide: number; priorN: number };
 }
+
+/** One rung of the top-down ladder: 4h bias, 15m levels, 5m confirmation, 1m entry. */
+export interface PlanRole {
+  role: 'bias' | 'levels' | 'confirm' | 'entry';
+  name: string;
+  tf: number;
+  label: string;
+  status: 'ok' | 'wait' | 'pending' | 'fail';
+  detail: string;
+}
+
+/** Indian options: chart direction + option chain + theta/expiry -> the contract to trade. */
+export interface OptLeg { action: 'BUY' | 'SELL'; strike: number; kind: 'CE' | 'PE'; premium: number; ltp: number; iv: number;
+  delta: number; gamma: number; theta: number; vega: number; oi: number | null }
+export interface OptionAnalysis {
+  symbol: string; verdict: 'TRADE' | 'WAIT' | 'NO TRADE' | 'CHART ONLY'; headline: string; lotSize: number; underlyingType: string;
+  instrumentId: number; spot: number; tokenSet: boolean; chainError: string | null; chainSource: 'nse' | 'upstox' | null; chainTime: string | null; volumeNote: string | null;
+  expiry: { t: number; date: string; weekly: boolean; dte: number }; expiries: { t: number; date: string; weekly: boolean; dte: number }[];
+  plan: { verdict: Verdict; direction: Direction | null; score: number; headline: string; entry: number | null; stop: number | null;
+    tp1: number | null; tp2: number | null; target: number | null; rr: number | null; roles: PlanRole[] | null; stage: string | null; warnings: string[] };
+  patterns: { name: string; dir: 'bull' | 'bear' | null; status: 'forming' | 'confirmed'; level: number | null; target: number | null; tf: string; detail: string; barsAgo: number }[];
+  chain: { spot: number; atmStrike: number; dte: number; pcr: number | null; pcrVolume: number | null; maxPain: number | null; callWall: number | null;
+    putWall: number | null; freshCallWriting: number | null; freshPutWriting: number | null; atmIv: number | null; skew: number | null;
+    straddle: number; expectedRange: [number, number]; buildUp: { ce: string | null; pe: string | null }; sentiment: string; notes: string[] } | null;
+  chainRows: { strike: number; ce: OptQuote; pe: OptQuote }[] | null;
+  iv: { atmIv: number | null; realisedVol: number | null; ivToRv: number | null; ivRank: number | null; state: string; historyDays: number };
+  recommendation: { structure: string | null; legs: OptLeg[]; why: string[]; warnings: string[]; netPremium?: number; maxLoss?: number;
+    maxProfit?: number | null; breakeven?: number; premiumStop?: number; premiumTarget?: number; premiumTp1?: number | null; thetaPerDay?: number;
+    thetaPerDayLot?: number; thetaWaitPerUnit?: number; deltaNet?: number; rr?: number | null; riskPerLot?: number; lots?: number | null } | null;
+  decay: { label: string; t: number; premium: number; thetaDay: number; lostSincePrev: number | null }[];
+  decayFor: { strike: number; kind: string; iv: number; ivSource: string };
+  expiryNotes: string[]; checks: { label: string; ok: boolean | null; detail: string; hard: boolean }[];
+  fundamentals: { symbol: string; verdict: string | null; quality?: number; valuation?: string; note?: string } | null;
+}
+export interface OptQuote { ltp: number | null; oi: number | null; prevOi: number | null; volume: number | null; ivDec: number | null }

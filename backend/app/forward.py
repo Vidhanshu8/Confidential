@@ -13,27 +13,36 @@ judged only on candles that arrive *after* the setup was issued, with the data l
     If that open is already past the stop or the target, the trade is void (gapped through).
   * Costs: the instrument's fee % (else the account's) on both sides, converted to R.
 
+A tenth track, "wide15m", takes the same top-down setups with the stop beyond the 15m tap/sweep extreme instead of
+under the 1m pullback swing, so the live results show which stop placement actually pays.
+
 A ninth track, "probe", takes every setup that passes the hard gates (direction, POI/sweep/OTE entry, R:R after costs,
 structure, not choppy) whatever its confluence score, at the current stop buffer with single-target exits, and stores
 which checks passed. That unbiased sample is what adapt.py learns the confluence weights from; learning only from
 trades the model already liked would just confirm its own bias.
+
+Top-down setups carry their 1m exit rules (topdown.early_exit); a shadow trade exits early on them exactly as the
+plan tells you to, so the live results include those exits. Under managed exits they apply until TP1 is touched.
 
 Nothing here is sent to a broker. Shadow trades live in the fwd_trades table only.
 Recommendations need FWD_MIN_TRADES closed live trades for both the candidate and the current variant.
 """
 from __future__ import annotations
 
+import json
 import threading
 from typing import Callable, Optional
 
 from . import db
 from .config import env
 from .plan import evaluate_managed, evaluate_outcome
+from .topdown import early_exit
 
 VARIANT_BUFFERS = (0.1, 0.2, 0.3, 0.5)
 EXITS = ("target", "managed")
 FWD_MIN_TRADES = 30
 PROBE = "probe"
+WIDE = "wide15m"   # same setups as your settings, but with the wide stop beyond the 15m extreme (top-down engine)
 _last: dict[int, int] = {}       # instrument id -> last candle time processed for new entries
 _lock = threading.Lock()
 
@@ -51,7 +60,7 @@ def is_live(candles: list[dict], candle_sec: int, now_ms: int) -> bool:
     return bool(candles) and now_ms - candles[-1]["t"] <= 3 * candle_sec * 1000 + 120_000
 
 
-def grade(tr: dict, candles: list[dict]) -> Optional[dict]:
+def grade(tr: dict, candles: list[dict], now_ms: Optional[int] = None, candle_sec: int = 60) -> Optional[dict]:
     """Advance one shadow trade with candles after its setup. Returns the fields that changed."""
     later = [c for c in candles if c["t"] > tr["plan_t"]]
     if not later:
@@ -71,6 +80,16 @@ def grade(tr: dict, candles: list[dict]) -> Optional[dict]:
         res = evaluate_managed(tr["direction"], entry_t - 1, tr["stop"], tr["tp1"], tr["tp2"], entry, path)
     else:
         res = evaluate_outcome(tr["direction"], entry_t - 1, tr["stop"], tr["target"], entry, path)
+    rules = json.loads(tr["exit_rules"]) if tr.get("exit_rules") else None
+    if rules:  # top-down setups: the 1m exit rules a trader following the plan would act on
+        closed = [c for c in path if now_ms is None or c["t"] + candle_sec * 1000 <= now_ms]
+        ex = early_exit(tr["direction"], rules, closed)
+        if ex and (res is None or ex["t"] < res["closedT"]):
+            tp1 = tr["tp1"] if tr["exits"] == "managed" else None
+            if tp1 is None or not any((c["h"] >= tp1 if d > 0 else c["l"] <= tp1) for c in closed if c["t"] <= ex["t"]):
+                r = (ex["exit"] - entry) * d / (abs(entry - tr["stop"]) or 1)
+                res = {"status": "win" if r > 0 else "loss", "closedT": ex["t"], "exit": ex["exit"], "r": r}
+                upd["exit_reason"] = "early: " + ex["reason"]
     if res:
         risk = abs(entry - tr["stop"])
         cost_r = 2 * (tr["fee_pct"] or 0.0) / 100 * abs(entry) / risk if risk else 0.0
@@ -80,7 +99,8 @@ def grade(tr: dict, candles: list[dict]) -> Optional[dict]:
 
 
 def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float], dict], fee_pct: float,
-         live_ok: bool, probe: Optional[dict] = None, probe_buffer: float = 0.3) -> dict:
+         live_ok: bool, probe: Optional[dict] = None, probe_buffer: float = 0.3, wide: Optional[dict] = None,
+         wide_exits: str = "managed") -> dict:
     """Grade open shadow trades, then open new ones for idle variants on a newly closed live candle.
     plan_for(buffer) -> plan dict (core engine verdict for that stop buffer)."""
     iid = inst["id"]
@@ -89,7 +109,7 @@ def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float
         return out
     with _lock:
         for tr in db.fwd_active(iid):
-            upd = grade(tr, candles)
+            upd = grade(tr, candles, now_ms, inst["candle_sec"])
             if upd:
                 db.fwd_update(tr["id"], **upd)
                 out["graded"] += 1
@@ -108,7 +128,14 @@ def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float
                 "issued_at": now_ms, "direction": probe["direction"], "verdict": probe["verdict"],
                 "score": probe["score"], "ref_price": probe["entry"], "stop": probe["stop"], "tp1": probe.get("tp1"),
                 "tp2": probe.get("tp2"), "target": probe["target"], "fee_pct": fee_pct,
-                "checks": {c["key"]: c["ok"] for c in probe.get("checks") or []}}))
+                "checks": {c["key"]: c["ok"] for c in probe.get("checks") or []}, "exit_rules": probe.get("exitRules")}))
+        if (wide and WIDE not in busy and wide.get("verdict") in ("TAKE", "CONSIDER") and wide.get("stop") is not None
+                and (wide.get("stopPlan") or {}).get("mode") == "structure"):
+            out["opened"] += int(db.fwd_add({
+                "instrument_id": iid, "variant": WIDE, "buffer": probe_buffer, "exits": wide_exits, "plan_t": last_t,
+                "issued_at": now_ms, "direction": wide["direction"], "verdict": wide["verdict"], "score": wide["score"],
+                "ref_price": wide["entry"], "stop": wide["stop"], "tp1": wide.get("tp1"), "tp2": wide.get("tp2"),
+                "target": wide["target"], "fee_pct": fee_pct, "exit_rules": wide.get("exitRules")}))
         for b in VARIANT_BUFFERS:
             todo = [ex for ex in EXITS if vkey(b, ex) not in busy]
             if not todo:
@@ -121,7 +148,7 @@ def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float
                                     "plan_t": last_t, "issued_at": now_ms, "direction": p["direction"],
                                     "verdict": p["verdict"], "score": p["score"], "ref_price": p["entry"],
                                     "stop": p["stop"], "tp1": p.get("tp1"), "tp2": p.get("tp2"), "target": p["target"],
-                                    "fee_pct": fee_pct})
+                                    "fee_pct": fee_pct, "exit_rules": p.get("exitRules")})
                 out["opened"] += int(added)
     return out
 
@@ -167,7 +194,8 @@ def summary(current_of: Callable[[int], str], instrument_id: Optional[int] = Non
     """current_of(instrument id) -> the variant matching that instrument's live settings."""
     rows = db.fwd_trades(instrument_id)
     probe_rows = [r for r in rows if r["variant"] == PROBE]
-    rows = [r for r in rows if r["variant"] != PROBE]
+    wide_rows = [r for r in rows if r["variant"] == WIDE]
+    rows = [r for r in rows if r["variant"] not in (PROBE, WIDE)]
     variants = [vkey(b, ex) for b in VARIANT_BUFFERS for ex in EXITS]
     overall = {v: _stats([r for r in rows if r["variant"] == v]) for v in variants}
     per = []
@@ -180,4 +208,7 @@ def summary(current_of: Callable[[int], str], instrument_id: Optional[int] = Non
     recent = sorted((r for r in rows if r["status"] not in ("pending", "open")), key=lambda r: -(r["closed_t"] or 0))[:40]
     active = [r for r in rows if r["status"] in ("pending", "open")]
     return {"variants": variants, "overall": overall, "perInstrument": per, "recent": recent, "active": active,
-            "probe": _stats(probe_rows), "minTrades": FWD_MIN_TRADES, "enabled": enabled()}
+            "probe": _stats(probe_rows), "minTrades": FWD_MIN_TRADES, "enabled": enabled(),
+            "stopCompare": {"swing": _stats([r for r in rows if r["variant"] == current_of(r["instrument_id"])
+                                             and r["plan_t"] >= min((w["plan_t"] for w in wide_rows), default=1 << 62)]),
+                            "wide": _stats(wide_rows)}}

@@ -12,7 +12,7 @@ from typing import Optional
 
 from .guard import GUARD_DEFAULTS, SPIKE_LOOKBACK, anomalies, circuit, gap_risk, hunt_proof_stop, liquidity
 from .levels import key_levels, raided
-from .mtf import analyze_tf, resample, timeframes
+from .mtf import MIN_TF_CANDLES, analyze_tf, resample, timeframes
 from .smc import kill_zone
 
 W = {  # default confluence weights (walk-forward validation can tune these; see validate.py)
@@ -49,6 +49,17 @@ def resample_tail(candles: list[dict], base_sec: int, tf: int, bars: int = HTF_W
     if need >= len(candles):
         return resample(candles, tf)[-bars:]
     return resample(candles[-need:], tf)[1:][-bars:]
+
+
+def closed_resample(candles: list[dict], base_sec: int, tf: int) -> list[dict]:
+    """Resample to `tf` and drop the last bucket unless its final base candle has arrived: a plan built on a forming
+    candle changes with every tick, which is exactly the flip-flopping a trader can't act on."""
+    if tf <= base_sec or not candles:
+        return candles
+    out = resample(candles, tf)
+    if out and candles[-1]["t"] < out[-1]["t"] + tf * 1000 - base_sec * 1000:
+        out = out[:-1]
+    return out
 
 
 def build_plan(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book: Optional[dict] = None,
@@ -196,34 +207,9 @@ def build_plan(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book:
         check("volume", "Volume confirmation", False, "no volume data (pick a volume element or import CSV with volume)", available=False)
 
     # 10. Order flow: book imbalance, or (exchange feeds) cumulative volume delta agreeing without divergence
-    cvd = (flow or {}).get("cvd")
-    spoof = (book or {}).get("spoof") or {}
-    pulled_for = spoof.get("pulledBid" if long_ else "pulledAsk", 0)
-    if book and book.get("imbalance") is not None:
-        real = book.get("imbalanceReal")
-        imb = real if real is not None else book["imbalance"]
-        ok = imb * d >= 0.15
-        detail = (f"imbalance {imb * 100:+.0f}%" + (" (proven walls only)" if real is not None else "")
-                  + f" over {book.get('levels')} levels")
-        if cvd and cvd.get("slope") is not None:
-            cvd_ok = cvd["slope"] * d > 0 and cvd.get("divergence") != ("bearish" if long_ else "bullish")
-            ok = ok or cvd_ok
-            detail += f"; CVD {'rising' if cvd['slope'] > 0 else 'falling'}"
-        if pulled_for >= 2:  # the support you'd be leaning on keeps disappearing
-            ok = False
-            detail += f"; {pulled_for} {'bid' if long_ else 'ask'} walls pulled in {spoof['windowS'] // 60} min"
-        check("book", f"Order flow leans {'bid' if long_ else 'ask'} (book imbalance ≥ 15% or CVD agrees)", ok, detail)
-    elif cvd and cvd.get("slope") is not None:
-        check("book", "Cumulative volume delta agrees", cvd["slope"] * d > 0,
-              f"CVD {'rising' if cvd['slope'] > 0 else 'falling'} over {cvd.get('bars')} bars")
-    else:
-        check("book", "Order book confirmation", False, "no recent order book snapshot", available=False)
-    for wmsg in _flow_warnings(flow, long_):
-        plan["warnings"].append(wmsg)
-    if pulled_for >= 2:
-        plan["warnings"].append(f"Spoofing: {pulled_for} large {'bid' if long_ else 'ask'} orders near price were pulled "
-                                f"before being traded in the last {spoof['windowS'] // 60} min. Book support on your "
-                                "side is not real; don't lean on it.")
+    bk = book_check(book, flow, long_)
+    check("book", bk["label"], bk["ok"], bk["detail"], available=bk["available"])
+    plan["warnings"].extend(bk["warnings"])
 
     # 11. ICT kill zone
     kz = kill_zone(c[-1]["t"])
@@ -275,6 +261,8 @@ def build_plan(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book:
     plan["stopPlan"] = {**hp, "stop": stop}
     if (price - stop) * d > 3 * atr:
         plan["warnings"].append("Stop is wider than 3× ATR, so position size will be small.")
+    # Sanity: levels a human would never accept mean the history holds bad prices (e.g. a mis-read tick).
+    levels_bad = stop <= 0 or (price - stop) * d > 10 * atr or (price - stop) * d > 0.25 * abs(price)
 
     liq = (sm["bsl"] + sm["equalHighs"] + ([rng["high"]] if rng else [])) if long_ else \
           (sm["ssl"] + sm["equalLows"] + ([rng["low"]] if rng else []))
@@ -312,41 +300,18 @@ def build_plan(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book:
                 tp1=tp1, tp2=tp2, rr1=rr1, rr2=rr2, target=target, rr=rr)
 
     # ---- manipulation & market-quality guards ----
-    kind = g.get("kind") or "other"
-    an = anomalies(c, base_sec, g.get("newsTimes"))
-    lq = liquidity(c, base_sec, g.get("minTurnover"))
-    gr = gap_risk(c, base_sec) if kind != "crypto" else None
-    circ = circuit(c) if kind == "india_stock" else None
-    plan["guards"] = {"kind": kind, "spike": an["spike"], "wick": an["wick"], "liquidity": lq, "gaps": gr, "circuit": circ}
-    sp = an["spike"]
-    if sp and sp["news"]:
-        plan["warnings"].append(f"Volume burst {sp['barsAgo']} bar(s) ago lines up with a scheduled release. "
-                                "Fine to trade the follow-through, not the spike itself.")
-    if an["wick"]:
-        w = an["wick"]
-        plan["warnings"].append(f"Abnormal wick: a {w['side']} wick of {w['wickAtr']:.1f}x ATR {w['barsAgo']} bar(s) ago "
-                                "(stop run or a thin book being pushed). Expect it to be revisited; don't chase.")
-    if gr and gr["p90"] > risk:
-        plan["warnings"].append(f"Session gaps: 1 in 10 session opens jumped {gr['p90']:.6g} ({gr['p90Pct']:.2f}%), "
-                                f"{gr['p90'] / risk:.1f}x this stop distance. A stop can't protect you through a gap: "
-                                "close before the session ends or size for the gap.")
-    if circ and circ["near"] and not circ["at"]:
-        plan["warnings"].append(f"Near a circuit limit: {circ['movePct']:+.1f}% from the previous close, "
-                                f"{circ['toBandPct']:.1f}% from the {circ['band']:g}% band. If it locks you can't exit.")
+    guard_gates = market_guards(plan, c, base_sec, g, risk, atr)
 
     # ---- gates & verdict ----
-    gates = []
-    if sp and not sp["news"] and g.get("spikeGuard", True) and sp["barsAgo"] < SPIKE_LOOKBACK:
-        gates.append(f"abnormal {'up' if sp['up'] else 'down'} spike {sp['barsAgo']} bar(s) ago (volume z {sp['z']:.1f}, "
-                     f"range {sp['rangeAtr']:.1f}x ATR) with no scheduled news: possible pump, liquidation cascade or "
-                     "manipulation; let it settle")
-    if lq["thin"]:
-        gates.append(f"thin market: {lq['flatShare'] * 100:.0f}% of recent candles had no price change" if lq["turnover"] is None
-                     or lq["turnover"] >= (lq["minTurnover"] or 0) else
-                     f"thin market: about {lq['turnover']:,.0f} traded per day, below your minimum {lq['minTurnover']:,.0f}; "
-                     "thin books are easy to push around")
-    if circ and circ["at"]:
-        gates.append(f"at the {circ['band']:g}% circuit limit ({circ['movePct']:+.1f}%): the stock can lock and exits may be impossible")
+    gates = list(guard_gates)
+    if levels_bad:
+        gates.append(f"levels look wrong (stop {stop:.6g} is {(price - stop) * d / atr:.0f}x ATR from price): the price "
+                     "history probably holds bad readings; clear the history or re-pick the price element")
+    if not htf:
+        nxt = next((tf for tf in tfs[1:]), None)
+        need = (MIN_TF_CANDLES * nxt // base_sec - len(candles)) if nxt else None
+        gates.append("no higher-timeframe confirmation yet" + (f": about {need} more {bs['label']} candles needed, or load "
+                                                               "history on the dashboard" if need and need > 0 else ""))
     if htf and htf["bias"] != bias:
         gates.append("higher timeframe disagrees")
     if not (poi or sweep or (rng and next(x for x in checks if x["key"] == "ote")["ok"])):
@@ -539,3 +504,80 @@ def journal_stats(rows: list[dict]) -> dict:
         "maxDrawdownR": mdd,
         "byScore": bands,
     }
+
+
+def book_check(book: Optional[dict], flow: Optional[dict], long_: bool) -> dict:
+    """Order-flow confluence for one side: book imbalance (proven walls only, when spoof tracking has them) or CVD."""
+    d = 1 if long_ else -1
+    if book is None and flow and flow.get("book"):
+        book = flow["book"]
+    out = {"label": "Order book confirmation", "ok": None, "detail": "no recent order book snapshot",
+           "available": False, "warnings": list(_flow_warnings(flow, long_))}
+    cvd = (flow or {}).get("cvd")
+    spoof = (book or {}).get("spoof") or {}
+    pulled_for = spoof.get("pulledBid" if long_ else "pulledAsk", 0)
+    if book and book.get("imbalance") is not None:
+        real = book.get("imbalanceReal")
+        imb = real if real is not None else book["imbalance"]
+        ok = imb * d >= 0.15
+        detail = (f"imbalance {imb * 100:+.0f}%" + (" (proven walls only)" if real is not None else "")
+                  + f" over {book.get('levels')} levels")
+        if cvd and cvd.get("slope") is not None:
+            cvd_ok = cvd["slope"] * d > 0 and cvd.get("divergence") != ("bearish" if long_ else "bullish")
+            ok = ok or cvd_ok
+            detail += f"; CVD {'rising' if cvd['slope'] > 0 else 'falling'}"
+        if pulled_for >= 2:  # the support you'd be leaning on keeps disappearing
+            ok = False
+            detail += f"; {pulled_for} {'bid' if long_ else 'ask'} walls pulled in {spoof['windowS'] // 60} min"
+        out.update(label=f"Order flow leans {'bid' if long_ else 'ask'} (book imbalance ≥ 15% or CVD agrees)",
+                   ok=ok, detail=detail, available=True)
+    elif cvd and cvd.get("slope") is not None:
+        out.update(label="Cumulative volume delta agrees", ok=cvd["slope"] * d > 0, available=True,
+                   detail=f"CVD {'rising' if cvd['slope'] > 0 else 'falling'} over {cvd.get('bars')} bars")
+    if pulled_for >= 2:
+        out["warnings"].append(f"Spoofing: {pulled_for} large {'bid' if long_ else 'ask'} orders near price were pulled "
+                               f"before being traded in the last {spoof['windowS'] // 60} min. Book support on your "
+                               "side is not real; don't lean on it.")
+    return out
+
+
+def market_guards(plan: dict, c: list[dict], base_sec: int, g: dict, risk: float, atr: float) -> list[str]:
+    """Manipulation & market-quality guards: fills plan["guards"], appends warnings, returns hard gates."""
+    kind = g.get("kind") or "other"
+    an = anomalies(c, base_sec, g.get("newsTimes"))
+    lq = liquidity(c, base_sec, g.get("minTurnover"))
+    gr = gap_risk(c, base_sec) if kind != "crypto" else None
+    circ = circuit(c) if kind == "india_stock" else None
+    plan["guards"] = {"kind": kind, "spike": an["spike"], "wick": an["wick"], "liquidity": lq, "gaps": gr, "circuit": circ}
+    sp = an["spike"]
+    if sp and sp["news"]:
+        plan["warnings"].append(f"Volume burst {sp['barsAgo']} bar(s) ago lines up with a scheduled release. "
+                                "Fine to trade the follow-through, not the spike itself.")
+    if an["wick"]:
+        w = an["wick"]
+        plan["warnings"].append(f"Abnormal wick: a {w['side']} wick of {w['wickAtr']:.1f}x ATR {w['barsAgo']} bar(s) ago "
+                                "(stop run or a thin book being pushed). Expect it to be revisited; don't chase.")
+    if gr and risk > 0 and gr["p90"] > risk:
+        plan["warnings"].append(f"Session gaps: 1 in 10 session opens jumped {gr['p90']:.6g} ({gr['p90Pct']:.2f}%), "
+                                f"{gr['p90'] / risk:.1f}x this stop distance. A stop can't protect you through a gap: "
+                                "close before the session ends or size for the gap.")
+    if circ and circ["near"] and not circ["at"]:
+        plan["warnings"].append(f"Near a circuit limit: {circ['movePct']:+.1f}% from the previous close, "
+                                f"{circ['toBandPct']:.1f}% from the {circ['band']:g}% band. If it locks you can't exit.")
+    gates = []
+    if sp and not sp["news"] and g.get("spikeGuard", True) and sp["barsAgo"] < SPIKE_LOOKBACK:
+        gates.append(f"abnormal {'up' if sp['up'] else 'down'} spike {sp['barsAgo']} bar(s) ago (volume z {sp['z']:.1f}, "
+                     f"range {sp['rangeAtr']:.1f}x ATR) with no scheduled news: possible pump, liquidation cascade or "
+                     "manipulation; let it settle")
+    feed_flat = kind == "fx" and lq.get("flatShare") is not None and lq["flatShare"] >= 0.9
+    if feed_flat:
+        plan["warnings"].append("This feed gives one price per candle (no high/low range), common for free 1m FX data. "
+                                "Sweeps and wicks are invisible on it; a broker feed (MT5 / OANDA) is more precise.")
+    if lq["thin"] and kind != "fx":   # major FX is never thin; flat candles there are the feed, not the market
+        gates.append(f"thin market: {lq['flatShare'] * 100:.0f}% of recent candles had no price change" if lq["turnover"] is None
+                     or lq["turnover"] >= (lq["minTurnover"] or 0) else
+                     f"thin market: about {lq['turnover']:,.0f} traded per day, below your minimum {lq['minTurnover']:,.0f}; "
+                     "thin books are easy to push around")
+    if circ and circ["at"]:
+        gates.append(f"at the {circ['band']:g}% circuit limit ({circ['movePct']:+.1f}%): the stock can lock and exits may be impossible")
+    return gates

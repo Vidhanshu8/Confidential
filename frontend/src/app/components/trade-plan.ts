@@ -23,6 +23,17 @@ import { Plan } from '../models';
             <div class="muted">Higher-timeframe bias: {{ p.direction === 'LONG' ? '▲ bullish' : '▼ bearish' }}</div>
           }
           <div class="headline">{{ p.headline }}</div>
+          @if (p.roles?.length) {
+            <div class="ladder">
+              @for (r of p.roles!; track r.role) {
+                <div [class]="'rung ' + r.status" [title]="r.detail">
+                  <span class="tf">{{ r.label }} · {{ r.name }}</span>
+                  <span class="st">{{ r.status === 'ok' ? '✓' : r.status === 'wait' ? '…' : r.status === 'fail' ? '✗' : '○' }}</span>
+                  <span class="dt">{{ r.detail }}</span>
+                </div>
+              }
+            </div>
+          }
         </div>
         <div class="score" [title]="'Share of available confluence that passed. It is not a win probability; see the Journal for measured hit-rates.'">
           <svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="15.9" class="trk" /><circle cx="18" cy="18" r="15.9" class="val" [attr.stroke-dasharray]="p.score + ' 100'" /></svg>
@@ -63,6 +74,27 @@ import { Plan } from '../models';
           @if (p.headwinds?.length) {
             <span [class.warn-t]="p.headwinds!.length >= 2">Headwinds: {{ p.headwinds!.join(' · ') }}</span>
           }
+        </div>
+      }
+      @if (p.lock; as lk) {
+        <div class="judge small">
+          @switch (lk.status) {
+            @case ('confirming') { <span class="warn-t">Forming {{ lk.have }}/{{ lk.need }}: shown as actionable only after it survives {{ lk.need }} candle closes.</span> }
+            @case ('new') { <span class="pos">New setup, confirmed on candle close. Levels are now locked.</span> }
+            @case ('active') { <span class="pos">Locked setup · {{ lk.candles }} of {{ lk.maxAge }} candles · now {{ (lk.progressR ?? 0) >= 0 ? '+' : '' }}{{ (lk.progressR ?? 0).toFixed(2) }}R.
+              Ends on stop, target, an opposite CHoCH, an opposite TAKE, or staleness — not on one candle's read.</span>
+              @if (p.fresh; as f) { <span class="muted">Latest candle alone: {{ f.verdict }}{{ f.direction ? ' ' + f.direction : '' }} ({{ f.score }})</span> } }
+            @case ('exit') { <span class="exit-now">EXIT {{ lk.direction }} NOW: {{ lk.reason }}</span> }
+            @default { <span class="muted">Last setup ended ({{ lk.status }}): {{ lk.reason }}</span> }
+          }
+          @if (p.planSec) { <span class="muted">Plan on {{ p.planSec >= 3600 ? p.planSec / 3600 + 'h' : p.planSec / 60 + 'm' }} closed candles</span> }
+        </div>
+      }
+      @if (p.direction && p.exitRules; as xr) {
+        <div class="judge small">
+          <span title="Exits run on the entry timeframe, so a fast reversal gets you out before the full stop.">1m exits:
+            @if (xr.invalidation !== null) { close {{ p.direction === 'LONG' ? 'below' : 'above' }} <b>{{ fmtNum(xr.invalidation) }}</b> · }
+            crash candle ≥ <b>{{ fmtNum(2.5 * xr.atrEntry) }}</b> against you · opposite 5m CHoCH</span>
         </div>
       }
       @if (p.adaptive; as ad) {
@@ -173,6 +205,13 @@ import { Plan } from '../models';
     }
   `,
   styles: `
+    .ladder { display: grid; gap: 3px; margin-top: 8px; max-width: 640px; }
+    .rung { display: grid; grid-template-columns: 150px 18px 1fr; gap: 6px; font-size: 12px; align-items: baseline; }
+    .rung .tf { color: var(--muted, #8b95a7); }
+    .rung.ok .st { color: #22c55e; } .rung.wait .st { color: #f59e0b; } .rung.fail .st { color: #ef4444; }
+    .rung.pending { opacity: .55; }
+    .rung .dt { overflow-wrap: anywhere; }
+    .exit-now { color: #fff; background: #dc2626; padding: 2px 8px; border-radius: 4px; font-weight: 700; }
     .hero { border-left-width: 5px; }
     .hero.act-buy { border-left-color: var(--good); } .hero.act-sell { border-left-color: var(--critical); }
     .hero.act-consider { border-left-color: var(--warning); } .hero.act-hold { border-left-color: var(--border-strong); }

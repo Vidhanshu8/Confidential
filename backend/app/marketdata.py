@@ -194,6 +194,88 @@ def upstox_resolve(symbol: str) -> dict:
     return hits[0]
 
 
+_masters: dict[str, tuple[float, list[dict]]] = {}
+
+
+def upstox_master_cached(exchange: str) -> list[dict]:
+    """The instrument master parsed once an hour (it's ~90k rows)."""
+    hit = _masters.get(exchange)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    rows = _upstox_master(exchange)
+    _masters[exchange] = (time.time(), rows)
+    return rows
+
+
+_chains: dict[tuple[str, str], tuple[float, list]] = {}
+
+
+def upstox_option_chain(underlying_key: str, expiry_date: str) -> list[dict]:
+    """Upstox v2 option chain (LTP, OI, previous OI, volume, bid/ask, IV and Greeks per strike). Needs a token."""
+    tok = env("UPSTOX_ACCESS_TOKEN")
+    if not tok:
+        raise RuntimeError("The live option chain needs UPSTOX_ACCESS_TOKEN in backend/.env (Upstox developer app → "
+                           "generate an access token; it expires daily). Expiries, lot sizes, chart analysis and "
+                           "theta estimates work without it.")
+    hit = _chains.get((underlying_key, expiry_date))
+    if hit and time.time() - hit[0] < 15:
+        return hit[1]
+    with _http() as h:
+        r = h.get("https://api.upstox.com/v2/option/chain",
+                  params={"instrument_key": underlying_key, "expiry_date": expiry_date},
+                  headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"})
+    if r.status_code == 401:
+        raise RuntimeError("Upstox rejected the access token (they expire daily): generate a new one and update .env.")
+    if r.status_code >= 400:
+        raise RuntimeError(f"Upstox option chain error {r.status_code}: {r.text[:200]}")
+    data = r.json().get("data") or []
+    _chains[(underlying_key, expiry_date)] = (time.time(), data)
+    return data
+
+
+# ---------------------------------------------------------------- NSE website option chain
+# The public option chain on nseindia.com (the same JSON the site's own page loads). NSE only serves it to a browser
+# session, so the client first opens the option-chain page to get its cookies, and re-does that when they expire.
+_NSE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+_nse: dict = {"client": None, "t": 0.0}
+_nse_cache: dict[tuple, tuple[float, Any]] = {}
+
+
+def _nse_client(fresh: bool = False):
+    import httpx
+
+    if fresh or _nse["client"] is None or time.time() - _nse["t"] > 240:
+        if _nse["client"] is not None:
+            _nse["client"].close()
+        c = httpx.Client(timeout=20, follow_redirects=True, headers={
+            "User-Agent": _NSE_UA, "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.nseindia.com/option-chain"})
+        c.get("https://www.nseindia.com/option-chain")
+        _nse.update(client=c, t=time.time())
+    return _nse["client"]
+
+
+def _nse_get(path: str, params: dict) -> Any:
+    key = (path, tuple(sorted(params.items())))
+    hit = _nse_cache.get(key)
+    if hit and time.time() - hit[0] < 15:
+        return hit[1]
+    for attempt in range(2):
+        r = _nse_client(fresh=attempt > 0).get(f"https://www.nseindia.com/api/{path}", params=params)
+        if r.status_code == 200 and r.headers.get("content-type", "").startswith("application/json"):
+            data = r.json()
+            _nse_cache[key] = (time.time(), data)
+            return data
+    raise RuntimeError(f"NSE website refused the request ({r.status_code}). It blocks automated traffic at times; "
+                       "try again in a minute, or set UPSTOX_ACCESS_TOKEN to use Upstox instead.")
+
+
+def nse_option_chain(symbol: str, expiry_date: str, index: bool) -> dict:
+    """expiry_date YYYY-MM-DD. Returns NSE's {records: {data, underlyingValue, timestamp, ...}, filtered: ...}."""
+    d = datetime.strptime(expiry_date, "%Y-%m-%d").strftime("%d-%b-%Y")
+    return _nse_get("option-chain-v3", {"type": "Indices" if index else "Equity", "symbol": symbol.upper(), "expiry": d})
+
+
 def _upstox(symbol: str, sec: int, days: int) -> tuple[list[dict], dict]:
     inst = upstox_resolve(symbol)
     key = inst["instrument_key"]

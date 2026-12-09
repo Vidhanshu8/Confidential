@@ -98,6 +98,23 @@ import { Account, Desk, ModelStats, Outlook } from '../models';
             Exit style <select [(ngModel)]="acc.exitStyle"><option value="managed">Managed (TP1 + breakeven + TP2)</option><option value="target">Single target</option></select></label>
           <label title="Let live shadow-trade results switch each instrument's stop buffer / exit style (only on strong evidence: 30+ live trades, 90% confidence) and re-learn the confluence weights from live probe trades. Every change is logged on the Live test page.">
             Adaptive learning from live results <input type="checkbox" class="chk" [(ngModel)]="acc.adaptive" /></label>
+          <label title="Top-down: 4h bias, 15m levels, 5m confirmation, 1m entry, with 1m exits for fast reversals. Classic: one plan timeframe with higher-timeframe bias (the Scanner and Lab always use classic).">
+            Engine <select [(ngModel)]="acc.engine"><option value="topdown">Top-down SMC/ICT (bias → levels → confirm → entry)</option><option value="classic">Classic (single plan timeframe)</option></select></label>
+          @if (acc.engine !== 'classic') {
+            <label title="Each timeframe has one job. All use closed candles only.">Timeframes:
+              bias <select [(ngModel)]="acc.tfBias">@for (o of tfOpts; track o[0]) { @if (o[0] >= 3600) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              levels <select [(ngModel)]="acc.tfLevels">@for (o of tfOpts; track o[0]) { @if (o[0] >= 300 && o[0] <= 14400) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              confirm <select [(ngModel)]="acc.tfConfirm">@for (o of tfOpts; track o[0]) { @if (o[0] <= 3600) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              entry <select [(ngModel)]="acc.tfEntry">@for (o of tfOpts; track o[0]) { @if (o[0] <= 900) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select></label>
+          }
+          @if (acc.engine !== 'classic') {
+            <label title="1m swing: the stop sits just beyond the 1m pullback the entry came from (about a third of the risk, so bigger size for the same money, but hit more often). 15m extreme: beyond the 15m tap/sweep, with 1m early exits. The Live test runs both.">
+              Stop placement <select [(ngModel)]="acc.topdownStop"><option value="swing">1m pullback swing (tight)</option><option value="structure">15m tap/sweep extreme (wide)</option></select></label>
+          }
+          <label title="Classic engine only. Plans are built on closed candles of at least this timeframe. Shorter candles (e.g. 1-minute candles from the browser extension) are combined, and the forming candle is ignored, so a plan can only change when a candle closes.">
+            Plan timeframe at least <select [(ngModel)]="acc.planMinTfSec"><option [ngValue]="60">1 min</option><option [ngValue]="300">5 min</option><option [ngValue]="900">15 min</option><option [ngValue]="3600">1 hour</option></select></label>
+          <label title="Classic engine only (top-down confirms with the 5m break itself). A new TAKE / CONSIDER must appear on this many consecutive candle closes before it is shown as actionable. Once shown, the setup and its levels stay locked until the stop, the target, an opposite CHoCH, an opposite TAKE, or 20 candles without either.">
+            Confirm a new setup over closes <input type="number" min="1" max="5" [(ngModel)]="acc.confirmCandles" /></label>
           <label title="Paper-trade every stop-buffer / exit variant on live data (Live test page). Nothing is sent to a broker.">
             Run the live forward test <input type="checkbox" class="chk" [(ngModel)]="acc.forwardTest" /></label>
           <p class="muted small">Also always on: spoofed-wall filter on crypto books, abnormal-wick and circuit-limit warnings, gap-risk sizing, rollover and weekend warnings.</p>
@@ -198,6 +215,7 @@ import { Account, Desk, ModelStats, Outlook } from '../models';
 export class AccountPage {
   private api = inject(Api);
   a = signal<Account | null>(null);
+  tfOpts: [number, string][] = [[60, '1m'], [180, '3m'], [300, '5m'], [900, '15m'], [1800, '30m'], [3600, '1h'], [14400, '4h'], [86400, '1D']];
   presets = signal<Record<string, Partial<Account>>>({});
   out = signal<Outlook | null>(null);
   desk = signal<Desk | null>(null);

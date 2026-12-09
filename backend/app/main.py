@@ -31,14 +31,14 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
-from . import adapt, forward, options as opt, patterns, review, scanner, spreads, stability, validate
+from . import adapt, forward, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
 from .mtf import rel_volume_series
 from .orderbook import metrics as book_metrics
-from .topdown import build_topdown
-from .plan import build_plan, closed_resample, evaluate_outcome, journal_stats, replay
+from .topdown import ICT_W, build_topdown
+from .plan import CONSIDER_SCORE, TAKE_SCORE, build_plan, closed_resample, evaluate_outcome, journal_stats, replay
 from .risk import EMOTIONS, RULE_DEFAULTS, desk_status, exposure_check, legs, trader_stats
 from .smc import kill_zone
 from . import fundamentals as fa
@@ -127,7 +127,7 @@ class AccountModel(BaseModel):
     riskPct: float = Field(1.0, gt=0, le=10)
     maxDailyLossPct: float = Field(3.0, gt=0, le=50)
     maxOpenTrades: int = Field(3, ge=1, le=50)
-    minRR: float = Field(2.0, ge=0.5, le=20)
+    minRR: float = Field(3.0, ge=0.5, le=20)
     monthlyTargetPct: float = Field(5.0, ge=0, le=1000)
     expectedWinRatePct: float = Field(45, gt=0, lt=100)
     tradesPerMonth: int = Field(20, ge=1, le=2000)
@@ -281,7 +281,8 @@ def latest_book(instrument_id: int) -> Optional[dict]:
 def base_weights() -> dict:
     """Weights you set (Lab / API) or the defaults: the starting point the adaptive layer learns from."""
     w = db.kv_get("weights")
-    return {**validate.W, "entry": 10, **(w.get("weights") if w else {})}  # "entry": the top-down 1m trigger
+    # Top-down extras: the 1m trigger, chart patterns and the ICT checks (POI grade, displacement, inducement, PO3, SMT)
+    return {**validate.W, **ICT_W, **(w.get("weights") if w else {})}
 
 
 def current_weights() -> Optional[dict]:
@@ -358,13 +359,74 @@ def engine_plan(inst: dict, candles: list[dict], acc: dict, book, flow, fee: flo
     if acc.get("engine", "topdown") == "topdown":
         gopts = {"stopMode": acc.get("topdownStop", "swing"), **gopts}
         p = build_topdown(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), book, flow=flow,
-                          weights=current_weights(), fee_pct=fee, guard=gopts, roles=roles_of(acc), now_ms=now_ms())
+                          weights=current_weights(), fee_pct=fee, guard=gopts, roles=roles_of(acc), now_ms=now_ms(),
+                          smt=smt_partner(inst))
         return p
     cs, plan_sec = plan_input(inst, candles, acc)
     p = build_plan(cs, plan_sec, current_settings(), float(acc["minRR"]), book, flow=flow,
                    weights=current_weights(), fee_pct=fee, guard=gopts)
     p["planSec"] = plan_sec
     return p
+
+
+# SMT pairs: (this market, its correlated partner). Checked in order; NIFTY after BANKNIFTY so the substring can't clash.
+SMT_PAIRS = [("BTC", "ETH"), ("ETH", "BTC"), ("XAU", "XAG"), ("GOLD", "SILVER"), ("GC=F", "SI=F"), ("XAG", "XAU"),
+             ("SILVER", "GOLD"), ("SI=F", "GC=F"), ("EURUSD", "GBPUSD"), ("GBPUSD", "EURUSD"), ("BANKNIFTY", "NIFTY"),
+             ("NIFTY", "BANKNIFTY"), ("NQ", "ES"), ("ES=F", "NQ=F")]
+
+
+def smt_partner(inst: dict) -> Optional[dict]:
+    """Candles of the correlated market for SMT divergence, if you have it loaded as an instrument."""
+    up = lambda x: inst_text(x).upper().replace("/", "").replace(" ", "")
+    me = up(inst)
+    for a, b in SMT_PAIRS:
+        if a in me and not (a == "NIFTY" and "BANKNIFTY" in me):
+            for o in db.list_instruments():
+                ot = up(o)
+                if o["id"] != inst["id"] and b in ot and not (b == "NIFTY" and "BANKNIFTY" in ot) and a not in ot:
+                    cs = db.get_candles(o["id"], 3000)
+                    if cs:
+                        return {"label": o["label"] or o["key"], "candles": cs, "baseSec": o["candle_sec"]}
+            return None
+    return None
+
+
+POI_KIND = {"order block": "OB", "FVG": "FVG", "breaker": "Breaker", "inverse FVG": "IFVG", "BPR": "BPR",
+            "unicorn": "Unicorn"}
+
+
+def chart_marks(p: Optional[dict]) -> Optional[dict]:
+    """What the extension draws on the site's chart: zones (OB / FVG / breaker / IFVG / BPR / unicorn) and lines
+    (liquidity, key levels, entry / stop / targets). Prices only: the overlay maps them to the chart's scale."""
+    if not p:
+        return None
+    sm = p.get("smc") or {}
+    poi = p.get("poi")
+    zones = []
+    for key, kind, cap in (("orderBlocks", "OB", 6), ("fvgs", "FVG", 6), ("breakers", "Breaker", 4),
+                           ("ifvgs", "IFVG", 4), ("bprs", "BPR", 3), ("unicorns", "Unicorn", 3)):
+        for z in (sm.get(key) or [])[-cap:]:
+            role = None
+            if poi and POI_KIND.get(poi["kind"]) == kind and poi["lo"] == z["lo"] and poi["hi"] == z["hi"]:
+                role = poi["status"]
+            zones.append({"kind": kind, "dir": z["dir"], "lo": z["lo"], "hi": z["hi"], "t": z.get("t"),
+                          "tested": z.get("tested"), "ce": z.get("ce"), "brokenT": z.get("brokenT"), "role": role})
+    lines = [{"kind": "bsl", "price": x, "label": "BSL"} for x in (sm.get("bsl") or [])[:3]]
+    lines += [{"kind": "ssl", "price": x, "label": "SSL"} for x in (sm.get("ssl") or [])[:3]]
+    lines += [{"kind": "eqh", "price": x, "label": "EQH"} for x in (sm.get("equalHighs") or [])[:2]]
+    lines += [{"kind": "eql", "price": x, "label": "EQL"} for x in (sm.get("equalLows") or [])[:2]]
+    rg = sm.get("range")
+    if rg:
+        lines.append({"kind": "eq", "price": rg["eq"], "label": "EQ 50%"})
+    for x in p.get("keyLevels") or []:
+        lines.append({"kind": "key", "price": x["price"], "label": x["label"]})
+    ict = p.get("ict") or {}
+    for gk, nm in (("ndog", "NDOG"), ("nwog", "NWOG")):
+        if ict.get(gk):
+            zones.append({"kind": nm, "dir": None, "lo": ict[gk]["lo"], "hi": ict[gk]["hi"], "t": ict[gk]["t"]})
+    trade = {k: p.get(k) for k in ("direction", "entry", "limitEntry", "stop", "tp1", "tp2", "verdict")}
+    return {"zones": zones, "lines": [x for x in lines if x["price"] is not None][:24], "trade": trade,
+            "tf": (p.get("roleTfs") or {}).get("levels") or p.get("planSec")}
 
 
 def core_plan(inst: dict, candles: list[dict], acc: dict) -> dict:
@@ -600,6 +662,7 @@ def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
         p = make_plan(inst, candles)
         update_plan_journal(inst, candles, p)   # the engine's raw read is what gets measured ...
         run_forward(inst, candles, p)
+        grade_paper(inst, candles)
         p = stable_view(inst, candles, p, commit=True)   # ... the confirmed, locked view is what you see
         db.update_plan_summary(instrument_id, p)
         out["plan"] = p
@@ -637,8 +700,12 @@ def ingest(req: IngestRequest):
         "rejected": rejected,
         "plan": p and {k: p.get(k) for k in ("verdict", "direction", "score", "headline", "entry", "limitEntry", "stop",
                                              "tp1", "tp2", "target", "rr", "lock", "fresh", "planSec", "adaptive",
-                                             "engine", "roles", "stage", "exitRules")},
+                                             "engine", "roles", "stage", "exitRules", "patterns", "rr1", "rr2", "poi",
+                                             "checks", "blockers", "warnings", "rawVerdict", "whyAt", "whyHeadline",
+                                             "fresh", "killZone")},
+        "scoreRule": {"take": TAKE_SCORE, "consider": CONSIDER_SCORE},
         "size": plan_size(inst, p) if p else None,
+        "marks": chart_marks(p),
     }
 
 
@@ -693,7 +760,22 @@ def plan_size(inst: dict, p: dict) -> Optional[dict]:
     out = {k: res.get(k) for k in keep}
     out["blockers"] = (res.get("blockers") or [])[:3]
     out["notes"] = ((res.get("warnings") or []) + (res.get("notes") or []))[:4]
-    out["currency"] = get_account().get("currency")
+    acc = get_account()
+    out["currency"] = acc.get("currency")
+    out["minRR"] = float(acc.get("minRR") or 3)
+    spec = spec_of(inst)
+    unit = (hint or {}).get("units") or float(spec.get("lotSize") or 1)
+    min_qty = float(spec.get("minQty") or spec.get("lotSize") or 1)
+    budget = float(acc.get("balance") or 0) * float(out.get("riskPctUsed") or acc.get("riskPct") or 1) / 100
+    if budget > 0:
+        # The widest stop your account can afford with the smallest position: the chart decides the stop, the
+        # account decides whether you can take it.
+        out["riskBudget"] = budget
+        out["minQty"] = min_qty
+        out["maxStopAtMinSize"] = budget / (min_qty * float(spec.get("multiplier") or 1))
+        out["stopDistance"] = abs(p["entry"] - p["stop"])
+    if hint:
+        out["lotUnits"] = unit
     if hint and res.get("qty"):
         out["stdLots"] = res["qty"] / hint["units"]
         out["contract"] = hint
@@ -1228,6 +1310,136 @@ def invest_delete(symbol: str):
     if not db.delete_stock(_norm_symbol(symbol)):
         raise HTTPException(404, "Not found")
     return {"ok": True}
+
+
+# ---------- paper trades: the extension's trade terminal (live P&L, exit, journal -> learning). No orders, no balance.
+class PaperOpen(BaseModel):
+    instrumentId: int
+    direction: Literal["LONG", "SHORT"]
+    entry: float = Field(gt=0)
+    stop: float = Field(gt=0)
+    target: Optional[float] = Field(None, gt=0)
+    qty: Optional[float] = Field(None, gt=0)       # units (oz, coins, shares); or give lots
+    lots: Optional[float] = Field(None, gt=0)
+    notes: Optional[str] = Field(None, max_length=1000)
+
+
+class PaperClose(BaseModel):
+    exit: Optional[float] = Field(None, gt=0)       # default: the live price
+
+
+def mark_price(inst: dict) -> Optional[float]:
+    px = live.latest_price(inst["id"])
+    if px is None:
+        cs = db.get_candles(inst["id"], 1)
+        px = cs[-1]["c"] if cs else None
+    return px
+
+
+def grade_paper(inst: dict, candles: list[dict]) -> None:
+    for tr in db.paper_list(inst["id"], "open"):
+        g = paper.grade(tr, candles, inst["candle_sec"], now_ms())
+        if not g:
+            continue
+        db.paper_update(tr["id"], mfe_r=g["mfe_r"], mae_r=g["mae_r"])
+        if g.get("close") is not None:
+            paper.close({**tr, "mfe_r": g["mfe_r"], "mae_r": g["mae_r"]}, g["close"], g["reason"], g["t"])
+            adapt.update(current_variant, base_weights())
+
+
+def _paper_view(tr: dict, inst: Optional[dict]) -> dict:
+    out = dict(tr)
+    if tr["status"] == "open" and inst:
+        px = mark_price(inst)
+        if px is not None:
+            out.update(mark=px, live=paper.pnl(tr, px))
+    return out
+
+
+@app.post("/api/paper")
+def paper_open(req: PaperOpen):
+    inst = _require(req.instrumentId)
+    d = 1 if req.direction == "LONG" else -1
+    if (req.entry - req.stop) * d <= 0:
+        raise HTTPException(422, "The stop-loss must be below entry for a buy and above entry for a sell.")
+    if req.target is not None and (req.target - req.entry) * d <= 0:
+        raise HTTPException(422, "The target must be above entry for a buy and below entry for a sell.")
+    spec = spec_of(inst)
+    hint = contract_hint(inst, spec)
+    unit = (hint or {}).get("units") or float(spec.get("lotSize") or 1)
+    qty = req.qty or ((req.lots or 0) * unit)
+    if not qty:
+        raise HTTPException(422, "Give the size: lots or units.")
+    mult = float(spec.get("multiplier") or 1)
+    candles = load_candles(inst["id"])
+    p = stable_view(inst, candles, make_plan(inst, candles), commit=False) if candles else {}
+    acc = get_account()
+    tid = db.paper_add({
+        "instrument_id": inst["id"], "label": inst["label"], "direction": req.direction, "opened_t": now_ms(),
+        "entry": req.entry, "stop": req.stop, "target": req.target, "qty": qty, "multiplier": mult,
+        "lots": qty / unit, "lot_units": unit, "risk_amount": abs(req.entry - req.stop) * qty * mult,
+        "fee_pct": fee_of(inst, acc), "plan_verdict": p.get("verdict"), "plan_direction": p.get("direction"),
+        "plan_score": p.get("score"), "plan_t": p.get("t"),
+        "checks": {c["key"]: c["ok"] for c in p.get("checks") or []} or None,
+        "patterns": [{k: x.get(k) for k in ("name", "tf", "status", "dir")} for x in p.get("patterns") or []][:6] or None,
+        "with_plan": (1 if p.get("verdict") in ("TAKE", "CONSIDER") and p.get("direction") == req.direction else 0)
+        if p.get("direction") else None,
+        "notes": req.notes,
+    })
+    return _paper_view(db.paper_get(tid), inst)
+
+
+@app.get("/api/paper")
+def paper_list(instrumentId: Optional[int] = None):
+    rows = db.paper_list(instrumentId)
+    insts = {i["id"]: i for i in db.list_instruments()}
+    return {"open": [_paper_view(r, insts.get(r["instrument_id"])) for r in rows if r["status"] == "open"],
+            "closed": [r for r in rows if r["status"] == "closed"][:50], "stats": paper.stats(rows)}
+
+
+@app.post("/api/paper/{trade_id}/close")
+def paper_close(trade_id: int, body: PaperClose):
+    tr = db.paper_get(trade_id)
+    if not tr:
+        raise HTTPException(404, "Trade not found")
+    if tr["status"] != "open":
+        raise HTTPException(409, "Trade already closed")
+    inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
+    px = body.exit or (mark_price(inst) if inst else None)
+    if px is None:
+        raise HTTPException(422, "No live price: give the exit price.")
+    out = paper.close(tr, px, "manual", now_ms())
+    adapt.update(current_variant, base_weights())
+    return out
+
+
+@app.delete("/api/paper/{trade_id}")
+def paper_remove(trade_id: int):
+    if not db.paper_delete(trade_id):
+        raise HTTPException(404, "Trade not found")
+    return {"ok": True}
+
+
+class QuickAccount(BaseModel):
+    balance: float = Field(gt=0)
+    currency: str = Field("USD", min_length=1, max_length=10)
+    riskPct: float = Field(1.0, gt=0, le=10)
+    minRR: float = Field(3.0, ge=1, le=20)
+    leverage: Optional[float] = Field(None, ge=1, le=3000)
+
+
+@app.post("/api/account/quick")
+def account_quick(body: QuickAccount):
+    """The extension's account setup: just what sizing needs. Everything else keeps its current value."""
+    acc = get_account()
+    acc.update(balance=body.balance, currency=body.currency.upper(), riskPct=body.riskPct, minRR=body.minRR,
+               peakBalance=max(float(acc.get("peakBalance") or 0), body.balance))
+    if body.leverage:
+        acc["leverage"] = body.leverage
+    db.kv_set("account", acc)
+    with _plan_lock:
+        _plan_cache.clear()
+    return {k: acc.get(k) for k in ("balance", "currency", "riskPct", "minRR", "leverage")}
 
 
 # ---------- Indian options (Upstox): chart direction -> option chain -> theta / expiry -> the contract to trade

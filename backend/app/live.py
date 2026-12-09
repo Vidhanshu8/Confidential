@@ -75,3 +75,12 @@ def get(instrument_id: int, sec: int, spec: dict, last_closed_t: int,
     is_live = bool(c) and age < (EXTENSION_STALE_MS if cur["source"] == "extension" else 60_000) \
         and c["t"] + sec * 1000 > now_ms() - 1000
     return {"candle": c, "source": cur["source"], "ageMs": age, "live": is_live, "error": cur.get("error")}
+
+
+def latest_price(instrument_id: int, max_age_ms: int = EXTENSION_STALE_MS) -> Optional[float]:
+    """The last live tick (forming candle close) if it is recent, else None."""
+    with _lock:
+        x = _live.get(instrument_id)
+    if x and now_ms() - x["at"] <= max_age_ms and x.get("candle"):
+        return x["candle"].get("c")
+    return None

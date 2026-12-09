@@ -154,6 +154,9 @@ def update(configured_of: Callable[[int], str], base_weights: dict) -> dict:
                             "from": prev.get("active") or configured, "to": res["variant"], "why": res["reason"]})
             insts[str(iid)] = entry
         probe = [r for r in rows if r["variant"] == PROBE]
+        # Trades you ran in the extension terminal are live, labelled examples too (checks at entry + the R they made).
+        from . import paper
+        probe = probe + paper.learning_rows()
         lw = learn_weights(probe, base_weights)
         if lw["weights"] and lw["weights"] != st.get("weights"):
             moved = [f"{e['key']} {e['base']:g}->{e['learned']:g}" for e in lw["edges"] if e["learned"] != e["base"]]

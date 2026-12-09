@@ -30,6 +30,17 @@
   let backend = { ok: null, url: '' }; // dashboard sync status
   let lastPlan = null; // deep analysis from the backend (multi-timeframe SMC/ICT), confirmed + locked
   let lastSize = null; // position size for that plan, from the account's risk rules
+  let instrumentId = null; // this page's instrument in the backend (from the ingest reply)
+  let paperOpen = []; // paper trades running on this instrument (entered in the extension popup's terminal)
+  let paperTimer = null;
+  let lastMarks = null; // SMC / ICT zones and levels for the on-chart overlay (from the ingest reply)
+  let overlay = null;   // globalThis.TSAOverlay instance, drawn over the site's chart once calibrated
+  let scoreRule = { take: 70, consider: 55 }; // verdict thresholds (from the backend)
+  let whyOpen = true; // "Why this call" section expanded
+  let approach = { k: null, s: null, msg: '', t: 0 }; // "price approaching the plan's level" alert state
+  const APPROACH_ATR = 0.5; // within half a levels-TF ATR of the zone = "approaching"
+  const REARM_ATR = 1.0;    // must move this far away again before the same zone can re-alert
+  const PAPER_MS = 4000;
   let lastRejected = 0;
   let jumpTicks = []; // readings far from the current price, waiting to prove they're real
   const JUMP_CONFIRM = 3; // a jump must repeat on 3 readings in a row before it counts
@@ -59,10 +70,19 @@
       .sendMessage({ type: 'sync', payload })
       .then((r) => {
         const ok = !!(r && r.ok);
+        if (ok && r.body && r.body.instrumentId && r.body.instrumentId !== instrumentId) {
+          instrumentId = r.body.instrumentId;
+          refreshPaper();
+        }
         if (ok && r.body && r.body.plan !== undefined) {
           const prevPlan = lastPlan;
           lastPlan = r.body.plan;
           lastSize = r.body.size || null;
+          if (r.body.scoreRule) scoreRule = r.body.scoreRule;
+          if (r.body.marks !== undefined) {
+            lastMarks = r.body.marks;
+            if (overlay) overlay.setMarks(lastMarks, lastPrice);
+          }
           lastRejected = r.body.rejected || 0;
           planAlert(prevPlan, lastPlan);
         }
@@ -71,6 +91,74 @@
       })
       .catch(() => { if (backend.ok !== false) { backend.ok = false; render(); } });
   }
+
+  // ---------- paper trades (terminal in the popup; they run live here so they stay visible on the chart) ----------
+  function api(method, path, body) {
+    return chrome.runtime.sendMessage({ type: 'api', method, path, body });
+  }
+  async function refreshPaper() {
+    if (!instrumentId) return;
+    try {
+      const r = await api('GET', `/api/paper?instrumentId=${instrumentId}`);
+      if (r && r.ok) paperOpen = (r.body && r.body.open) || [];
+    } catch {}
+    renderPaper();
+  }
+  function livePnl(tr, px) {
+    const d = tr.direction === 'LONG' ? 1 : -1;
+    const gross = (px - tr.entry) * d * tr.qty * tr.multiplier;
+    const fees = (tr.entry + px) * tr.qty * tr.multiplier * (tr.fee_pct || 0) / 100;
+    const pnl = gross - fees;
+    return { pnl, r: tr.risk_amount ? pnl / tr.risk_amount : 0 };
+  }
+  function paperHtml() {
+    if (!paperOpen.length) return '';
+    return paperOpen.map((tr) => {
+      const px = lastPrice || tr.mark || tr.entry;
+      const { pnl, r } = livePnl(tr, px);
+      const d = tr.direction === 'LONG' ? 1 : -1;
+      const span = tr.target != null ? Math.abs(tr.target - tr.stop) : null;
+      const pos = span ? Math.max(0, Math.min(100, ((px - tr.stop) * d) / span * 100)) : null;
+      const cur = (lastSize && lastSize.currency) || '';
+      return `<div class="paper" data-tid="${tr.id}">
+        <div><b class="${d > 0 ? 'pos' : 'neg'}">${d > 0 ? 'BUY' : 'SELL'}</b> ${fmtN(tr.lots)} lot${tr.lots === 1 ? '' : 's'} @ ${fmt(tr.entry)}
+          <span class="sub">paper</span></div>
+        <div class="pnl ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${esc(cur)} <span>(${r >= 0 ? '+' : ''}${r.toFixed(2)}R)</span></div>
+        <div class="sub">SL ${fmt(tr.stop)}${tr.target != null ? ` · TP ${fmt(tr.target)}` : ''}${tr.mfe_r != null ? ` · best ${tr.mfe_r.toFixed(2)}R / worst ${(tr.mae_r || 0).toFixed(2)}R` : ''}</div>
+        ${pos != null ? `<div class="bar sltp" title="stop ← price → target"><i style="margin-left:${pos}%"></i></div>` : ''}
+        <div class="btns"><button class="danger" data-a="exit" data-id="${tr.id}">Exit at ${fmt(px)}</button></div>
+      </div>`;
+    }).join('');
+  }
+  function renderPaper() {
+    if (!ui) return;
+    const el = ui.body.querySelector('.paperbox');
+    if (!el) return;
+    const shown = [...el.querySelectorAll('.paper')].map((x) => Number(x.dataset.tid)).join(',');
+    if (shown !== paperOpen.map((t) => t.id).join(',')) {
+      el.innerHTML = paperHtml();
+      return;
+    }
+    // Same trades: update the numbers in place so a click on Exit is never lost to a re-render.
+    const tmp = document.createElement('div');
+    tmp.innerHTML = paperHtml();
+    el.querySelectorAll('.paper').forEach((box, i) => {
+      const nb = tmp.querySelectorAll('.paper')[i];
+      for (const sel of ['.pnl', '.bar.sltp']) {
+        const a = box.querySelector(sel), b = nb.querySelector(sel);
+        if (a && b) a.outerHTML = b.outerHTML;
+      }
+      const btn = box.querySelector('[data-a="exit"]'), nbtn = nb.querySelector('[data-a="exit"]');
+      if (btn && nbtn) btn.textContent = nbtn.textContent;
+    });
+  }
+  async function exitPaper(id) {
+    const r = await api('POST', `/api/paper/${id}/close`, lastPrice ? { exit: lastPrice } : {});
+    if (r && !r.ok) notice = 'Could not exit the paper trade: ' + ((r.body && r.body.detail) || r.error || 'backend offline');
+    await refreshPaper();
+    render();
+  }
+  const fmtN = (x) => (x == null ? '–' : Number(x).toLocaleString(undefined, { maximumFractionDigits: 4 }));
 
   // ---------- storage ----------
   const get = (area, key) => new Promise((r) => chrome.storage[area].get(key, (v) => r(v[key])));
@@ -90,6 +178,8 @@
   function startWatching() {
     stopTimer();
     timer = setInterval(sample, SAMPLE_MS);
+    if (paperTimer) clearInterval(paperTimer);
+    paperTimer = setInterval(refreshPaper, PAPER_MS);
     if (bookTimer) clearInterval(bookTimer);
     bookTimer = site.bidsSelector && site.asksSelector ? setInterval(sampleBook, BOOK_MS) : null;
     sync(candles.slice()); // idempotent: backend upserts by timestamp
@@ -99,7 +189,8 @@
   function stopTimer() {
     if (timer) clearInterval(timer);
     if (bookTimer) clearInterval(bookTimer);
-    timer = bookTimer = null;
+    if (paperTimer) clearInterval(paperTimer);
+    timer = bookTimer = paperTimer = null;
   }
 
   const q = (sel) => {
@@ -379,7 +470,7 @@
   }
 
   async function setSite(cfg) {
-    site = cfg;
+    site = { ...cfg, overlay: site && site.overlay };
     notice = '';
     await set('local', { [SITE_KEY]: site });
     await loadData();
@@ -394,6 +485,10 @@
     current = null;
     lastResult = null;
     lastPlan = lastSize = null;
+    instrumentId = null;
+    paperOpen = [];
+    lastMarks = null;
+    if (overlay) overlay.setMarks(null);
     chrome.runtime.sendMessage({ type: 'badge', action: null }).catch(() => {});
     render();
   }
@@ -454,6 +549,18 @@
         .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
         .btns button{flex:1;background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:6px;cursor:pointer;font:inherit;font-size:12px}
         .btns button:hover{background:#4b5563}
+        .chips{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+        .chip{background:#1f2937;color:#9ca3af;border:1px solid #374151;border-radius:10px;padding:2px 8px;cursor:pointer;font:inherit;font-size:11px}
+        .chip.on{background:#1e3a8a;color:#dbeafe;border-color:#3b82f6}
+        .warn.approach{background:#1e3a8a;color:#dbeafe}
+        .why{margin-top:8px;background:#111827;border:1px solid #374151;border-radius:6px;padding:6px 8px}
+        .why summary{cursor:pointer;font-weight:600;font-size:12px;color:#e5e7eb}
+        .why-d{font-size:12px;color:#e5e7eb;margin:6px 0 4px;word-break:normal}
+        .why-h{font-size:11px;font-weight:600;margin:6px 0 2px;text-transform:uppercase;letter-spacing:.03em;color:#9ca3af}
+        .why-r{display:flex;gap:6px;align-items:baseline;font-size:12px;margin:2px 0;word-break:normal}
+        .why-r b{width:14px;flex:none;text-align:center}
+        .why-r span{flex:1}
+        .why-r i{font-style:normal;color:#9ca3af;font-size:11px;flex:none}
         .btns .primary{background:#2563eb}.btns .primary:hover{background:#1d4ed8}
         .warn{background:#78350f;color:#fde68a;border-radius:6px;padding:6px;font-size:12px;margin:6px 0}
         .disc{color:#6b7280;font-size:10px;margin-top:8px;text-align:center}
@@ -461,6 +568,11 @@
         .size .qty{font-size:16px;font-weight:700;color:#fff}
         .ghost{opacity:.55}
         .warn-t{color:#fbbf24}
+        .paper{background:#0b1220;border:1px solid #374151;border-radius:8px;padding:6px 8px;margin:6px 0}
+        .paper .pnl{font-size:18px;font-weight:700;margin:2px 0}.paper .pnl span{font-size:12px;font-weight:400}
+        .bar.sltp{background:linear-gradient(90deg,#7f1d1d,#374151 33%,#14532d)}.bar.sltp i{background:#e5e7eb;width:3px}
+        .btns .danger{background:#b91c1c}.btns .danger:hover{background:#991b1b}
+        .pat{font-size:11px;margin:4px 0}
         details.quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
         details.quick summary{cursor:pointer;font-size:12px}
       </style>
@@ -477,6 +589,7 @@
       if (!a) return;
       const act = a.dataset.a;
       if (act === 'min') panel.classList.toggle('min');
+      if (act === 'why') { e.preventDefault(); whyOpen = !whyOpen; render(); }
       if (act === 'close') host.style.display = 'none';
       if (act === 'pick') startPicker('price');
       if (act === 'pickvol') startPicker('volume');
@@ -486,7 +599,15 @@
         render();
       }
       if (act === 'reset') resetData();
+      if (act === 'exit') exitPaper(Number(a.dataset.id));
       if (act === 'forget') forgetSite();
+      if (act === 'chart' && ensureOverlay()) overlay.calibrated() ? overlay.toggle(!overlay.on()).then(render) : overlay.calibrate(true);
+      if (act === 'realign' && ensureOverlay()) overlay.realign();
+      if (act === 'recal' && ensureOverlay()) overlay.calibrate(true);
+      if (act === 'layer' && ensureOverlay()) {
+        const l = overlay.layers().find((x) => x.name === a.dataset.l);
+        if (l) overlay.setLayer(l.name, !l.on).then(render);
+      }
     });
 
     // drag
@@ -546,8 +667,64 @@
     return `<div class="sub" style="margin-top:4px">${head}</div>
       <div class="sig" style="background:${col};font-size:16px">${esc(title)}</div>
       ${status}
-      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(p.headline || '')}</div>${ladder}${lv}${exits}${showLv ? sizeHtml() : ''}
+      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(p.headline || '')}</div>${ladder}${patHtml(p)}${lv}${exits}${showLv ? sizeHtml() : ''}
+      ${whyHtml(p)}
+      <div class="sub">Took a trade? Click the extension icon → <b>Trade terminal</b> to run it here with live P&amp;L.</div>
       ${lastRejected ? `<div class="sub warn-t">Ignored ${lastRejected} bad price reading(s) from the page.</div>` : ''}${extras}`;
+  }
+
+  // ---------- "Why this call": the exact checks, blockers and rule that produced the verdict on screen ----------
+  function whyHtml(p) {
+    const checks = p.checks || [];
+    const blockers = p.blockers || [];
+    if (!checks.length && !blockers.length && !(p.roles || []).length) return '';
+    const pass = checks.filter((c) => c.ok === true).sort((a, b) => b.weight - a.weight);
+    const fail = checks.filter((c) => c.ok === false).sort((a, b) => b.weight - a.weight);
+    const na = checks.filter((c) => c.ok === null || c.ok === undefined);
+    const got = pass.reduce((s, c) => s + c.weight, 0);
+    const avail = got + fail.reduce((s, c) => s + c.weight, 0);
+    const v = p.verdict;
+    const side = p.direction ? ' ' + p.direction : '';
+    const lock = p.lock || {};
+    const waitRole = (p.roles || []).find((r) => r.status === 'wait' || r.status === 'fail');
+    // The engine scores a setup only once all four steps are done; before that, show progress instead of "0/100".
+    const scored = !(v === 'WAIT' || (p.stage && p.stage !== 'ready'));
+    const pct = avail ? Math.round((100 * got) / avail) : 0;
+
+    // the decision itself, in one line, from the same rule the engine applies
+    let decide;
+    if (lock.status === 'confirming') decide = `Forming: the setup has to hold on the next candle close before it counts (${lock.have}/${lock.need}).`;
+    else if (v === 'WAIT') decide = waitRole ? `WAIT: the ${esc(waitRole.label)} ${esc(waitRole.name.toLowerCase())} step isn't done yet: ${esc(waitRole.detail)}.` : 'WAIT: the setup is not complete yet.';
+    else if (blockers.length) decide = `NO TRADE because ${blockers.length === 1 ? 'of a hard rule' : blockers.length + ' hard rules'} (a blocker overrides any score):`;
+    else if (v === 'TAKE') decide = `TAKE${side}: score ${p.score} ≥ ${scoreRule.take} and no blockers.`;
+    else if (v === 'CONSIDER') decide = `CONSIDER${side} (half size): score ${p.score} is between ${scoreRule.consider} and ${scoreRule.take}` +
+      (p.rawVerdict === 'TAKE' ? ', or it scored TAKE but was downgraded (see below).' : '.');
+    else if (v === 'NO TRADE' && p.stage === 'bias') decide = 'NO TRADE: the higher-timeframe bias is neutral, so there is no side to trade.';
+    else decide = `NO TRADE: score ${p.score} is below ${scoreRule.consider}.`;
+    const adjusted = p.rawVerdict && p.rawVerdict !== v && !['WAIT'].includes(v) && lock.status !== 'confirming'
+      ? `<div class="sub warn-t">The engine scored it ${esc(p.rawVerdict)}; risk / track-record rules changed it to ${esc(v)}.</div>` : '';
+
+    const row = (c, mark, cls, pts) => `<div class="why-r"><b class="${cls}">${mark}</b><span>${esc(c.label)}<span class="sub"> · ${esc(c.detail || '')}</span></span><i>${pts}</i></div>`;
+    const ts = p.whyAt ? new Date(p.whyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    const asOf = lock.status === 'active' && p.whyAt
+      ? `<div class="sub">These are the reasons from when the setup confirmed (${ts} candle). The latest candle alone reads ${esc((p.fresh && p.fresh.verdict) || '–')}${p.fresh && p.fresh.direction ? ' ' + esc(p.fresh.direction) : ''}; the locked call stands until its stop, target or an exit rule.</div>` : '';
+    const warns = (p.warnings || []).slice(0, 4);
+    return `<details class="why"${whyOpen ? ' open' : ''}><summary data-a="why">Why ${esc(v || '')}${esc(side)}: ${pass.length} for · ${fail.length} against${checks.length ? (scored ? ` · score ${p.score}/100` : ` · ${pct}% so far`) : ''}</summary>
+      <div class="why-d">${decide}</div>
+      ${blockers.map((b) => `<div class="why-r"><b class="neg">⛔</b><span>${esc(b)}</span><i></i></div>`).join('')}
+      ${adjusted}${asOf}
+      ${pass.length ? `<div class="why-h pos">For the trade (${got} pts)</div>${pass.map((c) => row(c, '✓', 'pos', '+' + c.weight)).join('')}` : ''}
+      ${fail.length ? `<div class="why-h neg">Against / missing (${avail - got} pts not earned)</div>${fail.map((c) => row(c, '✗', 'neg', '0/' + c.weight)).join('')}` : ''}
+      ${na.length ? `<div class="why-h">Not counted (no data)</div>${na.map((c) => row(c, '–', '', '')).join('')}` : ''}
+      ${warns.length ? `<div class="why-h warn-t">Warnings</div>${warns.map((w) => `<div class="why-r"><b class="warn-t">⚠</b><span>${esc(w)}</span><i></i></div>`).join('')}` : ''}
+      <div class="sub" style="margin-top:4px">${scored ? '' : `Not scored yet: the score is set when all four steps are done. So far ${got}/${avail} pts (${pct}%). `}Score = points of passed checks ÷ points of checks that could be judged${scored ? ` (${got}/${avail || 0})` : ''}. TAKE ≥ ${scoreRule.take}, CONSIDER ≥ ${scoreRule.consider}; any ⛔ blocker means NO TRADE. Weights adapt from graded live and paper trades.</div>
+    </details>`;
+  }
+
+  function patHtml(p) {
+    const ps = (p.patterns || []).slice(0, 4);
+    if (!ps.length) return '';
+    return `<div class="pat">Chart: ${ps.map((x) => `<b class="${x.dir === 'bull' ? 'pos' : x.dir === 'bear' ? 'neg' : ''}">${esc(x.name)}</b> ${esc(x.tf)} ${x.status === 'confirmed' ? '✓' : '(forming)'}`).join(' · ')}</div>`;
   }
 
   function sizeHtml() {
@@ -558,7 +735,12 @@
     const blockers = (s.blockers || []).map((b) => `<div class="neg">■ ${esc(b)}</div>`).join('');
     const notes = (s.notes || []).map((n) => `<div class="sub" style="word-break:normal">▲ ${esc(n)}</div>`).join('');
     const hint = !s.contract && s.lotSize === 1 ? '<div class="sub" style="word-break:normal">Units = 1 per price point. Set lot size / point value in the dashboard Setup for broker lots.</div>' : '';
-    return `<div class="size"><b>Position size</b> ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>
+    const fit = s.maxStopAtMinSize != null && s.stopDistance != null
+      ? (s.stopDistance > s.maxStopAtMinSize
+        ? `<div class="neg">Your account can afford a stop of at most ${fmt(s.maxStopAtMinSize)} at the smallest size; this setup needs ${fmt(s.stopDistance)}. Skip it.</div>`
+        : `<div class="sub">Fits your account: stop ${fmt(s.stopDistance)} (max ${fmt(s.maxStopAtMinSize)} at the smallest size) · min R:R 1:${s.minRR}</div>`)
+      : '';
+    return `<div class="size"><b>Position size</b> ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>${fit}
       <span class="qty">${fmtQty(s)}</span><br>
       <span class="sub">risk ${s.riskAmount != null ? s.riskAmount.toFixed(2) : '–'} ${esc(s.currency || '')} (${s.riskPctUsed != null ? s.riskPctUsed.toFixed(2) : '–'}% of account)</span>
       ${blockers}${notes}${hint}</div>`;
@@ -572,10 +754,92 @@
     }
   }
 
+  // ---------- on-chart overlay (order blocks, FVGs, breakers, liquidity, entry / SL / TP on the site's own chart) ----------
+  function ensureOverlay() {
+    if (overlay) return overlay;
+    if (!site || !globalThis.TSAOverlay) return null;
+    overlay = globalThis.TSAOverlay.create({
+      getCfg: () => site && site.overlay,
+      saveCfg: async (cfg) => { if (!site) return; site.overlay = cfg; await set('local', { [SITE_KEY]: site }); },
+      cssPath,
+      onChange: render,
+    });
+    overlay.setMarks(lastMarks, lastPrice);
+    return overlay;
+  }
+  function overlayBtns() {
+    const on = !!(site && site.overlay && site.overlay.cal);
+    const vis = on && site.overlay.on;
+    return `<div class="btns">
+        <button data-a="chart" title="Draw order blocks, FVGs, breakers, liquidity and the trade levels on this site's chart">${
+          !on ? 'Draw zones on chart' : vis ? 'Hide chart zones' : 'Show chart zones'}</button>
+        ${on ? '<button data-a="realign" title="The chart rescaled? Click the live price on it to line the drawing back up">Re-align</button>' +
+          '<button data-a="recal" title="Calibrate again: drag the chart area, then two price levels">Re-calibrate</button>' : ''}
+      </div>${on && vis && overlay ? `<div class="chips">${overlay.layers().map((l) =>
+        `<button class="chip${l.on ? ' on' : ''}" data-a="layer" data-l="${l.name}">${l.name}</button>`).join('')}</div>
+      <div class="sub">Hover a zone's ⓘ label for what it is. The white line is the live price: if it is not on the chart&rsquo;s price, press Re-align.</div>` : ''}`;
+  }
+
+  // ---------- "price is approaching your level" alert ----------
+  // While the plan waits for price to reach its 15m level (stage "levels"), alert once when price comes within
+  // half an ATR of the zone, and once more when it trades into it. Re-arms after price moves 1 ATR away.
+  function chime(high) {
+    try {
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      [0, 0.18].forEach((dt, i) => {
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.frequency.value = (high ? 880 : 660) * (i ? 1.25 : 1);
+        g.gain.setValueAtTime(0.0001, ac.currentTime + dt);
+        g.gain.exponentialRampToValueAtTime(0.15, ac.currentTime + dt + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dt + 0.16);
+        o.connect(g).connect(ac.destination);
+        o.start(ac.currentTime + dt);
+        o.stop(ac.currentTime + dt + 0.18);
+      });
+      setTimeout(() => ac.close(), 800);
+    } catch {}
+  }
+  function checkApproach() {
+    const p = lastPlan, z = p && p.poi;
+    if (!z || lastPrice == null || !z.atr) return;
+    const k = `${z.kind}|${z.lo}|${z.hi}`;
+    if (p.stage !== 'levels' || z.status !== 'next') {
+      if (approach.k === k && approach.msg && Date.now() - approach.t > 120000) { approach.msg = ''; render(); }
+      return;
+    }
+    const long = z.dir === 'bull';
+    const gap = long ? lastPrice - z.hi : z.lo - lastPrice; // > 0: price still outside the zone
+    const state = gap <= 0 ? 'in' : gap <= APPROACH_ATR * z.atr ? 'near' : null;
+    if (!state) {
+      if (approach.k === k && gap > REARM_ATR * z.atr) approach = { k: null, s: null, msg: '', t: 0 };
+      return;
+    }
+    if (approach.k === k && (approach.s === state || approach.s === 'in')) return;
+    const what = `${z.tfLabel || ''} ${z.kind} ${fmt(z.lo)}–${fmt(z.hi)}`.trim();
+    const side = long ? 'LONG' : 'SHORT';
+    const msg = state === 'in'
+      ? `Price is IN the ${what}. Now wait for the ${side} confirmation break; don't enter on the touch.`
+      : `Price is approaching the ${what} (${fmt(Math.abs(gap))} away). Get ready: the plan looks for a ${side} reaction there.`;
+    approach = { k, s: state, msg, t: Date.now() };
+    if (settings.notify) {
+      chime(state === 'in');
+      chrome.runtime.sendMessage({ type: 'notify', action: state === 'in' ? `At your level: ${side} setup` : `Approaching your level (${side})`,
+        site: site ? site.label || HOST : HOST, price: fmt(lastPrice), reason: msg }).catch(() => {});
+    }
+    render();
+  }
+  function approachHtml() {
+    if (!approach.msg) return '';
+    return `<div class="warn approach">${approach.s === 'in' ? '◎' : '⟶'} ${esc(approach.msg)}</div>`;
+  }
+
   function renderLive() {
     if (!ui) return;
     const el = ui.body.querySelector('.price');
     if (el) el.textContent = fmt(lastPrice);
+    if (overlay && lastPrice != null) overlay.setPrice(lastPrice);
+    checkApproach();
+    renderPaper();
   }
 
   function render() {
@@ -609,6 +873,8 @@
         backend.ok === null ? 'connecting…' : backend.ok ? '<span class="pos">● synced</span>' : '<span class="neg">● offline</span> (start the backend to keep history)'
       }</div>
       <div class="price">${fmt(lastPrice)}</div>
+      ${approachHtml()}
+      <div class="paperbox">${paperHtml()}</div>
       ${statusMsg ? `<div class="warn">${esc(statusMsg)}</div>` : ''}
       ${notice ? `<div class="warn">${esc(notice)}</div>` : ''}
       ${planHtml()}
@@ -635,6 +901,7 @@
         <button data-a="pickvol">${site.volSelector ? 'Re-pick' : 'Add'} volume</button>
         <button data-a="pickbook">${site.bidsSelector ? 'Re-pick' : 'Add'} order book</button>
       </div>
+      ${overlayBtns()}
       <div class="btns">
         <button data-a="reset">Clear history</button>
         <button data-a="forget">Stop watching</button>
@@ -657,6 +924,12 @@
         action: lastResult ? lastResult.action : null,
         have: lastResult ? lastResult.have : candles.length,
         need: Signals.requiredCandles(settings),
+        instrumentId,
+        label: site ? site.label : null,
+        plan: lastPlan && { verdict: lastPlan.verdict, direction: lastPlan.direction, entry: lastPlan.entry, stop: lastPlan.stop,
+          target: lastPlan.target, tp1: lastPlan.tp1, tp2: lastPlan.tp2, rr: lastPlan.rr, score: lastPlan.score,
+          headline: lastPlan.headline, lock: lastPlan.lock },
+        size: lastSize,
       });
     }
   });
@@ -681,6 +954,7 @@
       await loadData();
       showPanel();
       startWatching();
+      if (site.overlay && site.overlay.cal) ensureOverlay();
     }
   })();
 })();

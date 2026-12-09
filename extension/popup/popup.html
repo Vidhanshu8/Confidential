@@ -3,35 +3,82 @@
   <head>
     <meta charset="utf-8" />
     <style>
-      body { width: 300px; margin: 0; font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #e5e7eb; background: #111827; }
-      header { padding: 10px 12px; background: #1f2937; font-weight: 600; }
+      body { width: 340px; margin: 0; font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #e5e7eb; background: #111827; }
+      header { padding: 10px 12px; background: #1f2937; font-weight: 600; display: flex; justify-content: space-between; }
       main { padding: 10px 12px; }
-      .status { background: #1f2937; border-radius: 8px; padding: 8px; margin-bottom: 10px; }
+      h3 { margin: 12px 0 6px; font-size: 13px; color: #cbd5e1; }
+      .card { background: #1f2937; border-radius: 8px; padding: 8px; margin-bottom: 10px; }
       .sub { color: #9ca3af; font-size: 11px; }
       .row { display: flex; gap: 6px; margin: 6px 0; }
       button { flex: 1; background: #374151; color: #e5e7eb; border: 0; border-radius: 6px; padding: 7px; cursor: pointer; font: inherit; }
       button:hover { background: #4b5563; }
-      button.primary { background: #2563eb; }
-      button.primary:hover { background: #1d4ed8; }
+      button:disabled { opacity: .5; cursor: default; }
+      button.primary { background: #2563eb; } button.primary:hover { background: #1d4ed8; }
+      button.buy.on { background: #15803d; } button.sell.on { background: #b91c1c; }
+      button.danger { background: #b91c1c; flex: 0 0 auto; padding: 4px 10px; }
       details { margin-top: 10px; }
       summary { cursor: pointer; color: #9ca3af; }
-      label { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; gap: 8px; }
-      input, select { background: #1f2937; color: #e5e7eb; border: 1px solid #374151; border-radius: 4px; padding: 3px 5px; width: 110px; font: inherit; }
+      label { display: flex; justify-content: space-between; align-items: center; margin: 5px 0; gap: 8px; }
+      input, select { background: #111827; color: #e5e7eb; border: 1px solid #374151; border-radius: 4px; padding: 3px 5px; width: 120px; font: inherit; }
       input[type='checkbox'] { width: auto; }
-      .err { color: #f87171; font-size: 12px; min-height: 16px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
+      .grid label { margin: 2px 0; } .grid input { width: 80px; }
+      .err { color: #f87171; font-size: 12px; min-height: 0; }
+      .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
+      .pos { color: #4ade80; } .neg { color: #f87171; }
+      .big { font-size: 18px; font-weight: 700; }
+      .trade { border-top: 1px solid #374151; padding: 6px 0; }
+      .trade:first-child { border-top: 0; }
+      .lv { display: flex; gap: 6px; } .lv div { flex: 1; background: #111827; border-radius: 6px; padding: 3px 5px; font-size: 11px; }
+      .lv b { display: block; font-size: 13px; }
       .disc { color: #6b7280; font-size: 10px; text-align: center; margin-top: 8px; }
+      table { width: 100%; font-size: 11px; border-collapse: collapse; } td { padding: 1px 2px; } td:last-child { text-align: right; }
     </style>
   </head>
   <body>
-    <header>Trade Signal Assistant</header>
+    <header><span>Trade Signal Assistant</span><span class="sub" id="conn"></span></header>
     <main>
-      <div class="status" id="status">Loading…</div>
-      <div class="row">
-        <button class="primary" id="pick">Pick price element</button>
+      <!-- 1. account: asked first, used for every size -->
+      <div class="card" id="acctCard">
+        <div id="acctView"></div>
+        <div id="acctForm" hidden>
+          <b>Your account</b>
+          <div class="sub">Used to size every trade so a loss stays small. Stored only in your local backend.</div>
+          <label>Amount in account <input id="aBal" type="number" min="1" step="any" placeholder="e.g. 1000" /></label>
+          <label>Currency <input id="aCur" type="text" maxlength="10" value="USD" /></label>
+          <label>Risk per trade, % <input id="aRisk" type="number" min="0.1" max="5" step="0.1" value="1" /></label>
+          <label>Minimum reward : risk (1 : x) <input id="aRR" type="number" min="3" max="20" step="0.5" value="3" /></label>
+          <label>Leverage (broker) <input id="aLev" type="number" min="1" step="1" placeholder="e.g. 100" /></label>
+          <div class="err" id="aErr"></div>
+          <div class="row"><button class="primary" id="aSave">Save account</button></div>
+        </div>
       </div>
+
+      <!-- 2. the setup on this page -->
+      <div class="card" id="status">Loading…</div>
+
+      <!-- 3. trade terminal (paper) -->
+      <div class="card">
+        <b>Trade terminal</b> <span class="sub">paper: live P&amp;L only, nothing is sent to a broker</span>
+        <div class="row"><button class="buy on" id="tBuy">BUY</button><button class="sell" id="tSell">SELL</button></div>
+        <div class="grid">
+          <label>Entry <input id="tEntry" type="number" step="any" /></label>
+          <label><span id="tSizeLbl">Lots</span> <input id="tLots" type="number" min="0" step="any" /></label>
+          <label>Stop-loss <input id="tStop" type="number" step="any" /></label>
+          <label>Target <input id="tTgt" type="number" step="any" /></label>
+        </div>
+        <div class="sub" id="tCheck"></div>
+        <div class="err" id="tErr"></div>
+        <div class="row"><button id="tUse">Use engine setup</button><button class="primary" id="tOpen">Start trade</button></div>
+      </div>
+
+      <div class="card" id="openBox"><b>Open trades</b><div id="openList" class="sub">None.</div></div>
+      <div class="card" id="statsBox"></div>
+
       <div class="row">
+        <button id="pick">Pick price element</button>
         <button id="toggle">Show / hide panel</button>
-        <button id="dash">Open dashboard</button>
+        <button id="dash">Dashboard</button>
       </div>
 
       <details>
@@ -56,7 +103,7 @@
         <label>Dashboard URL <input id="dashboardUrl" type="text" /></label>
         <div class="err" id="err"></div>
         <div class="row"><button class="primary" id="save">Save</button></div>
-        <div class="sub">These settings drive the in-page panel. Dashboard analysis uses the settings saved in the dashboard.</div>
+        <div class="sub">Candle size should stay at 1 minute for the top-down engine (it builds 5m / 15m / 4h itself).</div>
       </details>
       <div class="disc">Suggestions only, not financial advice. Never places trades.</div>
     </main>

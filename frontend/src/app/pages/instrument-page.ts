@@ -407,11 +407,23 @@ export class InstrumentPage {
     if (!d || !sm) return [];
     const price = d.analysis.price ?? 0;
     const dist = (z: { lo: number; hi: number }) => (price < z.lo ? z.lo - price : price > z.hi ? price - z.hi : 0);
-    const pick = <T extends { lo: number; hi: number; dir: 'bull' | 'bear' }>(arr: T[]) =>
-      (['bull', 'bear'] as const).flatMap((side) => arr.filter((z) => z.dir === side).sort((a, b) => dist(a) - dist(b)).slice(0, 2));
+    const pick = <T extends { lo: number; hi: number; dir: 'bull' | 'bear' }>(arr: T[] | undefined, n = 2) =>
+      (['bull', 'bear'] as const).flatMap((side) => (arr ?? []).filter((z) => z.dir === side).sort((a, b) => dist(a) - dist(b)).slice(0, n));
+    const as = (label: string) => (z: { t: number; lo: number; hi: number; dir: 'bull' | 'bear' }): ChartZone =>
+      ({ fromT: z.t, lo: z.lo, hi: z.hi, kind: z.dir, label: `${label} ${z.dir === 'bull' ? '▲' : '▼'}` });
+    const ict = d.plan?.ict;
+    const gaps: ChartZone[] = (['ndog', 'nwog'] as const).flatMap((k) => {
+      const g = ict?.[k];
+      return g ? [{ fromT: g.t, lo: g.lo, hi: g.hi, kind: 'neutral' as const, label: k.toUpperCase() }] : [];
+    });
     return [
-      ...pick(sm.orderBlocks).map((z) => ({ fromT: z.t, lo: z.lo, hi: z.hi, kind: z.dir, label: 'OB' })),
-      ...pick(sm.fvgs).map((z) => ({ fromT: z.t, lo: z.lo, hi: z.hi, kind: z.dir, label: 'FVG' })),
+      ...pick(sm.orderBlocks).map(as('OB')),
+      ...pick(sm.fvgs).map(as('FVG')),
+      ...pick(sm.breakers, 1).map(as('Breaker')),
+      ...pick(sm.ifvgs, 1).map(as('IFVG')),
+      ...pick(sm.bprs, 1).map(as('BPR')),
+      ...pick(sm.unicorns, 1).map(as('Unicorn')),
+      ...gaps,
     ];
   });
 

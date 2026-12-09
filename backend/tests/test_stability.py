@@ -130,3 +130,19 @@ def test_market_fee_defaults():
     assert default_fee("RELIANCE.NS", {"feed": {"source": "yahoo", "symbol": "RELIANCE.NS"}}, 0.05) == 0.03
     assert default_fee("AAPL", {"feed": {"source": "yahoo", "symbol": "AAPL"}}, 0.05) == 0.05     # account default
     assert default_fee("XAU", {"feePct": 0.02}, 0.05) == 0.02                                      # your Setup wins
+
+
+def test_locked_setup_shows_the_reasons_it_was_confirmed_on():
+    iid = 990_001
+    stability.clear(iid)
+    a = {**_p(MIN), "checks": [{"key": "htf", "label": "bias", "ok": True, "weight": 20, "detail": "then"}],
+         "blockers": [], "roles": [{"role": "bias", "status": "ok"}]}
+    out = stability.apply(iid, a, [_c(0), _c(MIN)], 60, 1, True, 2 * MIN)
+    assert out["lock"]["status"] == "new" and out["whyAt"] == MIN
+    b = {**_p(3 * MIN, verdict="WAIT"), "checks": [{"key": "htf", "label": "bias", "ok": False, "weight": 20, "detail": "now"}],
+         "blockers": ["later blocker"], "roles": []}
+    out = stability.apply(iid, b, [_c(0), _c(MIN), _c(2 * MIN), _c(3 * MIN)], 60, 1, True, 4 * MIN)
+    assert out["lock"]["status"] == "active"
+    assert out["checks"][0]["detail"] == "then" and out["blockers"] == [] and out["whyAt"] == MIN
+    assert out["fresh"]["verdict"] == "WAIT"     # the latest read is still available alongside
+    stability.clear(iid)

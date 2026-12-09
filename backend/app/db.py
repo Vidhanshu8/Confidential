@@ -132,6 +132,21 @@ CREATE TABLE IF NOT EXISTS fwd_trades (
   UNIQUE (instrument_id, variant, plan_t)
 );
 CREATE INDEX IF NOT EXISTS fwd_by_status ON fwd_trades(instrument_id, status);
+CREATE TABLE IF NOT EXISTS paper_trades (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  instrument_id INTEGER REFERENCES instruments(id) ON DELETE SET NULL,
+  label         TEXT NOT NULL,
+  direction     TEXT NOT NULL,
+  opened_t      INTEGER NOT NULL,
+  entry REAL NOT NULL, stop REAL NOT NULL, target REAL, qty REAL NOT NULL, multiplier REAL NOT NULL DEFAULT 1,
+  lots REAL, lot_units REAL, risk_amount REAL, fee_pct REAL NOT NULL DEFAULT 0,
+  plan_verdict TEXT, plan_direction TEXT, plan_score INTEGER, plan_t INTEGER, checks TEXT, patterns TEXT,
+  with_plan INTEGER, notes TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  closed_t INTEGER, exit REAL, exit_reason TEXT, pnl REAL, r REAL, fees REAL,
+  mfe_r REAL, mae_r REAL
+);
+CREATE INDEX IF NOT EXISTS paper_by_status ON paper_trades(instrument_id, status);
 """
 
 MIGRATIONS = [
@@ -530,3 +545,52 @@ def delete_candles(instrument_id: int, ts: list[int]) -> int:
     with _lock, conn() as c:
         return c.executemany("DELETE FROM candles WHERE instrument_id = ? AND t = ?",
                              [(instrument_id, int(t)) for t in ts]).rowcount
+
+
+# ---------------------------------------------------------------- paper trades (extension terminal)
+PAPER_COLS = ("instrument_id", "label", "direction", "opened_t", "entry", "stop", "target", "qty", "multiplier", "lots",
+              "lot_units", "risk_amount", "fee_pct", "plan_verdict", "plan_direction", "plan_score", "plan_t", "checks",
+              "patterns", "with_plan", "notes")
+
+
+def _paper_row(r) -> dict:
+    d = dict(r)
+    for k in ("checks", "patterns"):
+        d[k] = json.loads(d[k]) if d.get(k) else None
+    return d
+
+
+def paper_add(t: dict) -> int:
+    vals = [json.dumps(t.get(k)) if k in ("checks", "patterns") and t.get(k) is not None else t.get(k) for k in PAPER_COLS]
+    with _lock, conn() as c:
+        cur = c.execute(f"INSERT INTO paper_trades ({', '.join(PAPER_COLS)}) VALUES ({', '.join('?' * len(PAPER_COLS))})", vals)
+        return int(cur.lastrowid)
+
+
+def paper_get(tid: int) -> Optional[dict]:
+    r = conn().execute("SELECT * FROM paper_trades WHERE id = ?", (tid,)).fetchone()
+    return _paper_row(r) if r else None
+
+
+def paper_list(instrument_id: Optional[int] = None, status: Optional[str] = None, limit: int = 500) -> list[dict]:
+    q, args = "SELECT * FROM paper_trades WHERE 1=1", []
+    if instrument_id is not None:
+        q += " AND instrument_id = ?"
+        args.append(instrument_id)
+    if status:
+        q += " AND status = ?"
+        args.append(status)
+    return [_paper_row(r) for r in conn().execute(q + " ORDER BY opened_t DESC LIMIT ?", (*args, limit))]
+
+
+def paper_update(tid: int, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    with _lock, conn() as c:
+        c.execute(f"UPDATE paper_trades SET {cols} WHERE id = ?", (*fields.values(), tid))
+
+
+def paper_delete(tid: int) -> bool:
+    with _lock, conn() as c:
+        return c.execute("DELETE FROM paper_trades WHERE id = ?", (tid,)).rowcount > 0

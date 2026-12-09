@@ -1,5 +1,5 @@
 """Classic chart patterns on any timeframe: double top / bottom, head & shoulders (and inverse), triangles, flags,
-and volume-backed range breakouts.
+volume-backed range breakouts, and the SMC Quasimodo (QM) reversal.
 
 Each pattern is reported with its direction, status ("forming" = the shape is there but the trigger line hasn't
 broken; "confirmed" = a candle CLOSED through the neckline / trendline / range), the trigger level and the textbook
@@ -129,6 +129,21 @@ def detect(candles: list[dict], tf_label: str = "") -> dict:
                 ok = (last - trig) * d > 0
                 add(nm, "bull" if d > 0 else "bear", "confirmed" if ok else "forming", trig, trig + move,
                     n - 1 if ok else end, f"pole {abs(move):.6g} ({abs(move) / atr:.1f} ATR), pause {pl:.6g}–{ph:.6g}")
+
+    # ---- Quasimodo (QM, SMC reversal): a sweep to a new extreme, then a close through the last opposite swing.
+    # Bullish: low A, high H, lower low B (the sweep), then a close above H. The QM level to buy a retrace is A.
+    for d, pts, opp in ((1, sl, sh), (-1, sh, sl)):
+        ext, oext = (l, h) if d > 0 else (h, l)
+        if len(pts) >= 2:
+            a_, b_ = pts[-2], pts[-1]
+            mid = [j for j in opp if a_ < j < b_]
+            if mid and (ext[a_] - ext[b_]) * d > 0.3 * atr and n - 1 - b_ <= 40:
+                hj = mid[-1]
+                j = closed_beyond(oext[hj], b_, d)
+                if j is not None:
+                    height = abs(oext[hj] - ext[b_])
+                    add("Quasimodo (QM)", "bull" if d > 0 else "bear", "confirmed", ext[a_], oext[hj] + d * height, j,
+                        f"swept {ext[b_]:.6g}, broke {oext[hj]:.6g}; QM level {ext[a_]:.6g} for the retrace")
 
     # ---- range breakout on volume
     rng = c[-21:-1]

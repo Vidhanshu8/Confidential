@@ -53,6 +53,9 @@ def clear(iid: int) -> None:
 
 
 LEVELS = ("verdict", "direction", "score", "entry", "limitEntry", "stop", "tp1", "tp2", "target", "rr", "rr1", "rr2")
+# The reasons behind a call. Saved with a confirmed setup so that, while it is locked, the panel explains the call it
+# shows (the setup's checks and score), not whatever the latest candle reads.
+WHY = ("checks", "blockers", "roles", "patterns", "rawVerdict", "headline", "poi")
 
 
 def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Optional[int] = None
@@ -109,6 +112,11 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
                 out.update({k: setup.get(k) for k in LEVELS})
                 out["management"] = setup.get("management") or out.get("management")
                 out["exitRules"] = setup.get("exitRules")
+                why = setup.get("why")
+                if why:
+                    out.update({k: why.get(k) for k in WHY if k != "headline"})
+                    out["whyHeadline"] = why.get("headline")
+                out["whyAt"] = setup["t"]
                 agree = fresh["direction"] == setup["direction"] and fresh["verdict"] in ACTIONABLE
                 out["headline"] = (f"{setup['direction']} setup confirmed {age} candle(s) ago is still valid; levels are "
                                    f"unchanged. " + ("The latest candle agrees." if agree else
@@ -132,7 +140,9 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
                 count = 1
             if count >= confirm:
                 st["setup"] = {**{k: fresh[k] for k in LEVELS}, "t": t, "confirmedAt": now_ms,
-                               "management": p.get("management"), "exitRules": p.get("exitRules")}
+                               "management": p.get("management"), "exitRules": p.get("exitRules"),
+                               "why": {k: p.get(k) for k in WHY}}
+                out["whyAt"] = t
                 st["pending"] = None
                 out["lock"] = {"status": "new", "since": t, "confirmedAt": now_ms, "candles": 0, "maxAge": MAX_AGE,
                                "confirmedOver": count}

@@ -26,7 +26,11 @@ from .levels import key_levels, raided
 from .mtf import MIN_TF_CANDLES, analyze_tf, tf_label
 from .plan import (BASE_WINDOW, CONSIDER_SCORE, TAKE_SCORE, W, _flow_summary, _overlay, book_check, closed_resample,
                    market_guards, regime)
-from .smc import kill_zone
+from .patterns import detect as detect_patterns
+from .smc import kill_zone, silver_bullet
+
+# Weights of the ICT checks the top-down engine adds on top of plan.W (the adaptive layer tunes them like the rest).
+ICT_W = {"entry": 10, "pattern": 10, "poiq": 5, "displacement": 8, "inducement": 5, "po3": 5, "smt": 8}
 
 ROLE_DEFAULTS = {"bias": 14400, "levels": 900, "confirm": 300, "entry": 60}
 ROLE_NAMES = {"bias": "Bias", "levels": "Levels", "confirm": "Confirmation", "entry": "Entry"}
@@ -82,9 +86,10 @@ def early_exit(direction: str, rules: Optional[dict], path: list[dict]) -> Optio
 def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book: Optional[dict] = None,
                   flow: Optional[dict] = None, weights: Optional[dict] = None, fee_pct: Optional[float] = None,
                   slip_pct: float = 0.0, guard: Optional[dict] = None, roles: Optional[dict] = None,
-                  now_ms: Optional[int] = None) -> dict:
-    """Same arguments and plan shape as plan.build_plan, plus role timeframes. now_ms drops a forming base candle."""
-    wt = {**W, "entry": 10, **(weights or {})}
+                  now_ms: Optional[int] = None, smt: Optional[dict] = None) -> dict:
+    """Same arguments and plan shape as plan.build_plan, plus role timeframes. now_ms drops a forming base candle.
+    smt: {"label", "candles", "baseSec"} of a correlated market (ETH for BTC, silver for gold...) for SMT divergence."""
+    wt = {**W, **ICT_W, **(weights or {})}
     g = {**GUARD_DEFAULTS, **(guard or {})}
     if book is None and flow and flow.get("book"):
         book = flow["book"]
@@ -97,7 +102,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         "rr1": None, "rr2": None, "rr": None, "mtf": [], "killZone": None, "regime": None, "blockers": [],
         "management": [], "smc": None, "t": candles[-1]["t"] if candles else None, "keyLevels": [], "ict": None,
         "flow": _flow_summary(flow), "costs": None, "stopPlan": None, "guards": None, "roles": [], "stage": "data",
-        "roleTfs": tfs, "planSec": tfs["entry"], "exitRules": None,
+        "roleTfs": tfs, "planSec": tfs["entry"], "exitRules": None, "patterns": [], "poi": None,
     }
     if not candles:
         plan["headline"] = "No candles yet."
@@ -123,7 +128,8 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     kl = key_levels(candles[-BASE_WINDOW:], base_sec)
     if kl:
         plan["keyLevels"] = kl["levels"]
-        plan["ict"] = {k: kl[k] for k in ("asian", "midnightOpen", "dailyOpen", "londonOpen", "pdh", "pdl", "pwh", "pwl")}
+        plan["ict"] = {k: kl[k] for k in ("asian", "midnightOpen", "dailyOpen", "londonOpen", "pdh", "pdl", "pwh", "pwl",
+                                       "london", "ndog", "nwog")}
     roles_out = plan["roles"]
 
     def role(k, status, detail):
@@ -165,20 +171,38 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     else:
         check("zone", "Price in discount/premium", False, "no dealing range yet", available=False)
 
+    # ---------------------------------------------------------------- chart patterns (15m and 1h, closed candles)
+    pats = []
+    for ptf in sorted({tfs["levels"], max(tfs["levels"], 3600)}):
+        pats += detect_patterns(_series(candles, base_sec, ptf, 220), tf_label(ptf))["patterns"]
+    plan["patterns"] = pats
+    fresh = [x for x in pats if x["status"] == "confirmed" and x["dir"] and x["barsAgo"] <= 12]
+    with_us = [x for x in fresh if x["dir"] == bias]
+    against_us = [x for x in fresh if x["dir"] != bias]
+    check("pattern", f"A confirmed chart pattern agrees ({'bullish' if long_ else 'bearish'})", bool(with_us) and not against_us,
+          "; ".join(f"{x['name']} {x['tf']} ({x['status']})" for x in pats[:4]) or "no clear chart pattern",
+          available=bool(fresh))
+
     # ---------------------------------------------------------------- 2. levels (15m)
     lsm, ln = L["smc"], len(lc)
     latr = _last_atr(L, price)
     pad = 0.25 * latr
     tap_from = lc[max(0, ln - TAP_WINDOW)]["t"]
     pois = [dict(z, kind="order block") for z in lsm["orderBlocks"] if z["dir"] == bias] + \
-           [dict(z, kind="FVG") for z in lsm["fvgs"] if z["dir"] == bias]
+           [dict(z, kind="FVG") for z in lsm["fvgs"] if z["dir"] == bias] + \
+           [dict(z, kind="breaker") for z in lsm["breakers"] if z["dir"] == bias] + \
+           [dict(z, kind="inverse FVG") for z in lsm["ifvgs"] if z["dir"] == bias] + \
+           [dict(z, kind="BPR") for z in lsm["bprs"] if z["dir"] == bias] + \
+           [dict(z, kind="unicorn") for z in lsm["unicorns"] if z["dir"] == bias]
     taps = []
     for z in pois:
         for c in lc[-TAP_WINDOW:]:
             if c["t"] > z["t"] and (c["l"] <= z["hi"] + pad if long_ else c["h"] >= z["lo"] - pad):
                 taps.append({**z, "tapT": c["t"]})
                 break
-    tap = max(taps, key=lambda z: z["tapT"]) if taps else None
+    # Most recent tap; on a tie prefer the higher-grade zone (unicorn > BPR > breaker > OB > IFVG > FVG).
+    grade = {"unicorn": 5, "BPR": 4, "breaker": 3, "order block": 2, "inverse FVG": 1, "FVG": 0}
+    tap = max(taps, key=lambda z: (z["tapT"], grade[z["kind"]])) if taps else None
     sweep = next((x for x in reversed(lsm["sweeps"]) if x["dir"] == bias and x["t"] >= tap_from), None)
     if sweep is None and kl:
         names = (("pdl", "PDL"), ("pwl", "PWL")) if long_ else (("pdh", "PDH"), ("pwh", "PWH"))
@@ -189,11 +213,43 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
             if lvl is not None and (hit := raided(lc, lvl, "low" if long_ else "high", lookback=TAP_WINDOW)):
                 sweep = {"t": hit["t"], "level": lvl, "dir": bias, "keyLevel": nm}
                 break
-    check("poi", f"Price tapped a {S['levels']['label']} order block / FVG", tap is not None,
+    check("poi", f"Price tapped a {S['levels']['label']} POI (OB / FVG / breaker / IFVG / BPR)", tap is not None,
           f"{tap['kind']} {tap['lo']:.6g}–{tap['hi']:.6g}" if tap else f"{len(pois)} {bias} zone(s), none tapped recently")
     check("sweep", f"{S['levels']['label']} {'sell' if long_ else 'buy'}-side liquidity swept", sweep is not None,
           (f"raided {sweep['keyLevel']} {sweep['level']:.6g}" if sweep and sweep.get("keyLevel")
            else f"swept {sweep['level']:.6g}" if sweep else "no recent sweep"))
+    if tap:
+        confl = [z["kind"] for z in pois if z is not tap and z["kind"] != tap["kind"]
+                 and min(z["hi"], tap["hi"]) > max(z["lo"], tap["lo"])]
+        ce_held = None
+        if tap["kind"] == "FVG" and tap.get("ce") is not None:
+            ce_held = all((c["c"] - tap["ce"]) * d >= 0 for c in lc if c["t"] >= tap["tapT"])
+        good = tap["kind"] in ("unicorn", "BPR") or bool(confl) or bool(ce_held)
+        check("poiq", "High-grade POI (unicorn / BPR / stacked zones / FVG held its 50% CE)", good,
+              f"{tap['kind']}" + (f" + {', '.join(sorted(set(confl)))}" if confl else "")
+              + ("; closes held the CE" if ce_held else "; closed through the CE" if ce_held is False else ""))
+    else:
+        check("poiq", "High-grade POI", False, "no POI tapped yet")
+    t_lvl = max([x["tapT"] for x in ([tap] if tap else [])] + [x["t"] for x in ([sweep] if sweep else [])], default=None)
+    # Inducement: the first pullback swing after the last structure break in our direction, taken out on the way
+    # into the POI. Retail stops there are the fuel; a POI reached WITHOUT taking it is more likely to fail.
+    brk = next((e for e in reversed(lsm["events"]) if e["dir"] == bias and (t_lvl is None or e["t"] < t_lvl)), None)
+    if brk and t_lvl is not None:
+        sw = [x for x in (lsm["swingLows"] if long_ else lsm["swingHighs"]) if brk["t"] < x["t"] < t_lvl]
+        idm = next((x for x in sw if any(c["t"] > x["t"] and c["t"] <= t_lvl and (c["l"] < x["price"] if long_
+                                                                                  else c["h"] > x["price"])
+                                         for c in lc)), None)
+        check("inducement", "Inducement taken before the level", idm is not None,
+              f"swept the {'low' if long_ else 'high'} {idm['price']:.6g} on the way in" if idm else
+              "no internal swing taken on the way in")
+    else:
+        check("inducement", "Inducement", False, "no structure break to measure from", available=False)
+    smt_res = _smt(lc, smt, tfs["levels"], long_) if smt else None
+    if smt_res is not None:
+        check("smt", f"SMT divergence with {smt['label']}", smt_res["ok"], smt_res["detail"])
+    else:
+        check("smt", "SMT divergence", False, "no correlated market loaded" if not smt else
+              f"not enough overlapping {smt['label']} data", available=False)
     lrng = lsm["range"]
     if lrng:
         ote = lrng["oteLong"] if long_ else lrng["oteShort"]
@@ -207,6 +263,12 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     ahead = [z for z in pois if (price - (z["hi"] if long_ else z["lo"])) * d > 0]
     nearest = min(ahead, key=lambda z: abs(price - (z["hi"] if long_ else z["lo"]))) if ahead else None
     t_tap = max([x["tapT"] for x in ([tap] if tap else [])] + [x["t"] for x in ([sweep] if sweep else [])], default=None)
+    # The level the plan is working from (tapped) or waiting for (next): drives the "approaching" alert and the
+    # highlight on the chart overlay.
+    z_ = tap or nearest
+    if z_:
+        plan["poi"] = {"status": "tapped" if tap else "next", "kind": z_["kind"], "dir": z_["dir"], "lo": z_["lo"],
+                       "hi": z_["hi"], "atr": latr, "tf": tfs["levels"], "tfLabel": S["levels"]["label"]}
 
     # Targets: opposite liquidity on the levels and bias timeframes, plus the obvious daily/weekly draws.
     liq = (lsm["bsl"] + lsm["equalHighs"] + ([lrng["high"]] if lrng else []) + B["smc"]["bsl"][:2]) if long_ else \
@@ -215,6 +277,12 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         liq += [kl[k] for k in (("pdh", "pwh") if long_ else ("pdl", "pwl")) if kl[k] is not None]
         if kl["asian"]:
             liq.append(kl["asian"]["high" if long_ else "low"])
+        if kl.get("london") and kl["london"]["complete"]:
+            liq.append(kl["london"]["high" if long_ else "low"])
+        for gk in ("ndog", "nwog"):
+            gp = kl.get(gk)
+            if gp and gp["hi"] - gp["lo"] >= 0.1 * latr:   # opening gaps: CE and far edge are draws
+                liq += [gp["ce"], gp["hi"] if long_ else gp["lo"]]
 
     reg = regime([c["c"] for c in cc], C["atr"])
     plan["regime"] = reg
@@ -258,6 +326,10 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         check("volume", "Volume", False, "no volume data", available=False)
     check("ltf", f"{S['confirm']['label']} {'bullish' if long_ else 'bearish'} CHoCH/BOS after the level", conf is not None,
           f"{conf['type']} at {conf['level']:.6g}" if conf else "not yet")
+    check("displacement", f"The {S['confirm']['label']} break came with displacement (big body / left an FVG)",
+          bool(conf and conf.get("displacement")),
+          ("displacement on the break" if conf.get("displacement") else "weak break, no displacement") if conf
+          else "no break yet")
     if conf is None:
         role("confirm", "wait", f"waiting for a {S['confirm']['label']} {'bullish' if long_ else 'bearish'} break after the level"
              + (f" (last break was {c_against['type']} against)" if c_against and c_against["t"] >= t_tap else ""))
@@ -270,7 +342,8 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     esm, en = E["smc"], len(ec)
     eatr = _last_atr(E, price)
     catr = _last_atr(C, price)
-    czones = [z for z in csm["orderBlocks"] + csm["fvgs"] if z["dir"] == bias and z["t"] >= t_tap]
+    czones = [z for z in csm["orderBlocks"] + csm["fvgs"] + csm["breakers"] + csm["ifvgs"]
+              if z["dir"] == bias and z["t"] >= t_tap]
     after = [c for c in ec if c["t"] > conf["t"]]
     pull_t = next((c["t"] for c in after if any((c["l"] <= z["hi"] if long_ else c["h"] >= z["lo"]) for z in czones)),
                   None)
@@ -304,7 +377,9 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     bk = book_check(book, flow, long_)
     check("book", bk["label"], bk["ok"], bk["detail"], available=bk["available"])
     plan["warnings"].extend(bk["warnings"])
-    check("killzone", "Inside an ICT kill zone", kz is not None, kz or "outside kill zones")
+    sb = silver_bullet(ec[-1]["t"])
+    check("killzone", "Inside an ICT kill zone / Silver Bullet hour", kz is not None or sb is not None,
+          " + ".join(x for x in (kz, sb) if x) or "outside kill zones")
     if reg["er"] is not None:
         check("regime", f"{S['confirm']['label']} is trending or cleanly ranging", reg["state"] != "choppy",
               f"{reg['state']} (efficiency {reg['er']:.2f}), volatility {reg['vol']}")
@@ -312,6 +387,16 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if mo is not None:
         check("levels", f"Price {'below' if long_ else 'above'} the NY midnight open", (mo - price) * d > 0,
               f"midnight open {mo:.6g}")
+    mo_t = next((x["t"] for x in (kl["levels"] if kl else []) if x["key"] == "midnightOpen"), None)
+    if mo is not None and mo_t is not None:
+        day = [c for c in candles if c["t"] >= mo_t]
+        ext_ = min(c["l"] for c in day) if long_ else max(c["h"] for c in day)
+        judas = (mo - ext_) * d >= 0.3 * catr
+        check("po3", f"Power of 3: a Judas swing {'below' if long_ else 'above'} the midnight open came first",
+              judas, (f"manipulation leg to {ext_:.6g} ({abs(mo - ext_) / catr:.1f} ATR past the open)" if judas
+                      else "no manipulation leg against the bias yet today"))
+    else:
+        check("po3", "Power of 3 (Judas swing)", False, "no NY midnight open yet", available=False)
     if reg["vol"] == "high":
         plan["warnings"].append("Volatility is in the top 20% of recent history. Expect wider swings and slippage; consider half size.")
     if trig is None:
@@ -366,14 +451,26 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     ext += (B["smc"]["bsl"] if long_ else B["smc"]["ssl"])[:2]
     if kl:
         ext += [kl[k] for k in (("pdh", "pwh") if long_ else ("pdl", "pwl")) if kl[k] is not None]
+    ext += [x["target"] for x in with_us if x.get("target") is not None]   # measured moves of agreeing patterns
     ext = sorted({x for x in ext if (x - tp1) * d > 0.5 * catr}, key=lambda x: (x - price) * d)
-    tp2 = ext[0] if ext else (tps[1] if len(tps) > 1 else price + d * 3 * risk)
+    cost_r = 2 * ((fee_pct or 0.0) + slip_pct) / 100 * abs(price) / risk if fee_pct is not None else 0.0
+    # The final target is the nearest external pool that pays your minimum R:R (looking no further than the next
+    # three pools: beyond that it is a wish, not a draw on liquidity).
+    paying = [x for x in ext[:3] if (x - price) * d / risk - cost_r >= min_rr]
+    tp2 = paying[0] if paying else ext[0] if ext else (tps[1] if len(tps) > 1 else price + d * 3 * risk)
     plan["targetPlan"] = {"tp1": "nearest liquidity", "tp2": "external liquidity" if ext else "next liquidity"}
     if (tp2 - tp1) * d <= 0:
         tp2 = tp1 + d * risk
     rr1, rr2 = (tp1 - price) * d / risk, (tp2 - price) * d / risk
-    cost_r = 2 * ((fee_pct or 0.0) + slip_pct) / 100 * abs(price) / risk if fee_pct is not None else 0.0
     target, rr = (tp1, rr1) if rr1 - cost_r >= min_rr else (tp2, rr2)
+    opp = [(z, k) for k, zs in (("order block", lsm["orderBlocks"]), ("breaker", lsm["breakers"]),
+                                ("unicorn", lsm["unicorns"]), ("BPR", lsm["bprs"]), ("inverse FVG", lsm["ifvgs"]))
+           for z in zs if z["dir"] != bias]
+    block = [(z, k) for z, k in opp if 0 < ((z["lo"] if long_ else z["hi"]) - price) * d < (tp1 - price) * d]
+    if block:
+        z, k = min(block, key=lambda x: ((x[0]["lo"] if long_ else x[0]["hi"]) - price) * d)
+        plan["warnings"].append(f"An opposing {S['levels']['label']} {k} at {z['lo']:.6g}–{z['hi']:.6g} sits before TP1: "
+                                "expect a reaction there; consider partials before it.")
     if fee_pct is not None:
         plan["costs"] = {"feePct": fee_pct, "slipPct": slip_pct, "costR": cost_r, "netRR": rr - cost_r}
         if cost_r >= 0.2:
@@ -389,6 +486,10 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if rr - cost_r < min_rr:
         gates.append(f"reward/risk {rr - cost_r:.2f}" + (" after costs" if cost_r else "") + f" is below your minimum "
                      f"{min_rr:g} (price already ran from the level, or liquidity is close)")
+    if against_us:
+        x = against_us[0]
+        gates.append(f"a confirmed {x['name'].lower()} on {x['tf']} points the other way (trigger {x['level']:.6g})"
+                     if x.get("level") is not None else f"a confirmed {x['name'].lower()} on {x['tf']} points the other way")
     # Choppy is scored, not gated: a sweep-and-reverse is a V on the 5m, which reads as choppy by construction.
     avail = sum(x["weight"] for x in checks if x["ok"] is not None)
     score = round(100 * sum(x["weight"] for x in checks if x["ok"]) / avail) if avail else 0
@@ -424,3 +525,27 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     else:
         plan.update(verdict="NO TRADE", headline=f"{side} entry triggered but confluence is low ({score}/100). Pass.")
     return plan
+
+
+def _smt(lc: list[dict], smt: dict, tf: int, long_: bool) -> Optional[dict]:
+    """SMT divergence on the levels timeframe: of two correlated markets, one sweeps its prior low (high) while the
+    other holds it. That split shows the sweep was a liquidity grab, not real selling (buying)."""
+    other = _series(smt.get("candles") or [], int(smt.get("baseSec") or tf), tf, BARS["levels"]) \
+        if int(smt.get("baseSec") or tf) <= tf else []
+    w = TAP_WINDOW
+    ot = {c["t"]: c for c in other}
+    pairs = [(c, ot[c["t"]]) for c in lc[-3 * w:] if c["t"] in ot]
+    if len(pairs) < int(2.4 * w):
+        return None
+    pr, rc = pairs[:-w], pairs[-w:]
+    k = "l" if long_ else "h"
+    ext = min if long_ else max
+    a_p, a_r = ext(x[0][k] for x in pr), ext(x[0][k] for x in rc)
+    b_p, b_r = ext(x[1][k] for x in pr), ext(x[1][k] for x in rc)
+    beyond = (lambda r, p: r < p) if long_ else (lambda r, p: r > p)
+    a_s, b_s = beyond(a_r, a_p), beyond(b_r, b_p)
+    word = "low" if long_ else "high"
+    if a_s != b_s:
+        who, held = ("this market", smt["label"]) if a_s else (smt["label"], "this market")
+        return {"ok": True, "detail": f"{'bullish' if long_ else 'bearish'} SMT: {who} took its prior {word}, {held} held"}
+    return {"ok": False, "detail": f"both {'took' if a_s else 'held'} their prior {word}: no divergence"}

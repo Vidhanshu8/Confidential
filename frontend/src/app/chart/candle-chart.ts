@@ -96,7 +96,7 @@ class ZonesPrimitive implements ISeriesPrimitive<Time> {
       @for (e of emas(); track e.name) {
         <span><i class="ln" [style.background]="e.color"></i>{{ e.name }}</span>
       }
-      @if (zones().length) { <span><i class="sw zb"></i><i class="sw zr"></i>bullish / bearish zones</span> }
+      @if (zones().length) { <span><i class="sw zb"></i><i class="sw zr"></i>bullish / bearish zones (OB, FVG, breaker, IFVG, BPR, unicorn; grey = opening gap)</span> }
       @if (planLines().length) { <span><i class="ln" style="background: var(--series-1)"></i>entry <i class="ln dash crit"></i>stop <i class="ln dash good"></i>target</span> }
       @if (markers().length) { <span class="pos">▲</span><span class="neg">▼</span><span>signal flips</span> }
     </div>
@@ -257,8 +257,8 @@ export class CandleChart {
 
     this.zonePrim.set(zones.map((z) => ({
       fromT: toTime(Math.max(z.fromT, s.t[0])), lo: z.lo, hi: z.hi, label: z.label,
-      fill: z.kind === 'bull' ? 'rgba(51, 140, 237, 0.13)' : 'rgba(235, 98, 99, 0.13)',
-      edge: z.kind === 'bull' ? 'rgba(51, 140, 237, 0.55)' : 'rgba(235, 98, 99, 0.55)',
+      fill: z.kind === 'bull' ? 'rgba(51, 140, 237, 0.13)' : z.kind === 'bear' ? 'rgba(235, 98, 99, 0.13)' : 'rgba(140, 140, 140, 0.12)',
+      edge: z.kind === 'bull' ? 'rgba(51, 140, 237, 0.55)' : z.kind === 'bear' ? 'rgba(235, 98, 99, 0.55)' : 'rgba(140, 140, 140, 0.55)',
     })));
 
     this.lastTime = times[times.length - 1];

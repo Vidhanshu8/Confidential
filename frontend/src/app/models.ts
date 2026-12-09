@@ -163,6 +163,14 @@ export interface SmcOverlay {
   equalHighs: number[];
   equalLows: number[];
   range: { high: number; low: number; eq: number; zone: string; pos: number; oteLong: [number, number]; oteShort: [number, number] } | null;
+  /** Order blocks price closed through: they flip sides. */
+  breakers?: Zone[];
+  /** FVGs price closed through: they flip sides. */
+  ifvgs?: Zone[];
+  /** Balanced price ranges: overlap of a bullish and a bearish FVG. */
+  bprs?: Zone[];
+  /** Breaker + FVG overlap. */
+  unicorns?: Zone[];
 }
 
 export interface Plan {
@@ -226,6 +234,9 @@ export interface IctLevels {
   asian: { high: number; low: number; complete: boolean; t: number } | null;
   midnightOpen: number | null; dailyOpen: number | null; londonOpen: number | null;
   pdh: number | null; pdl: number | null; pwh: number | null; pwl: number | null;
+  london?: { high: number; low: number; complete: boolean; t: number } | null;
+  ndog?: { lo: number; hi: number; ce: number; t: number } | null;
+  nwog?: { lo: number; hi: number; ce: number; t: number } | null;
 }
 export interface Wall { price: number; qty: number; x: number; ageS?: number; persistent?: boolean }
 export interface SpoofInfo { pulledBid: number; pulledAsk: number; pulled: { side: 'bid' | 'ask'; price: number; qty: number; t: number }[];

@@ -5,9 +5,9 @@ import math
 from typing import Optional
 
 RISK_PRESETS = {
-    "conservative": {"riskPct": 0.5, "maxDailyLossPct": 2.0, "minRR": 2.5, "maxOpenTrades": 2},
-    "moderate": {"riskPct": 1.0, "maxDailyLossPct": 3.0, "minRR": 2.0, "maxOpenTrades": 3},
-    "aggressive": {"riskPct": 2.0, "maxDailyLossPct": 5.0, "minRR": 1.5, "maxOpenTrades": 5},
+    "conservative": {"riskPct": 0.5, "maxDailyLossPct": 2.0, "minRR": 3.5, "maxOpenTrades": 2},
+    "moderate": {"riskPct": 1.0, "maxDailyLossPct": 3.0, "minRR": 3.0, "maxOpenTrades": 3},
+    "aggressive": {"riskPct": 2.0, "maxDailyLossPct": 5.0, "minRR": 3.0, "maxOpenTrades": 5},
 }
 
 ACCOUNT_DEFAULTS = {
@@ -17,7 +17,7 @@ ACCOUNT_DEFAULTS = {
     "riskPct": 1.0,
     "maxDailyLossPct": 3.0,
     "maxOpenTrades": 3,
-    "minRR": 2.0,
+    "minRR": 3.0,   # trades must pay at least 1:3: fewer, longer-lasting, safer for a small account
     "monthlyTargetPct": 5.0,
     "expectedWinRatePct": 45.0,
     "tradesPerMonth": 20,

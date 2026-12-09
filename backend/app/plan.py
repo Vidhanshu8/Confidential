@@ -385,6 +385,8 @@ def _overlay(sm: dict) -> dict:
         "sweeps": [strip(x) for x in sm["sweeps"]],
         "bsl": sm["bsl"], "ssl": sm["ssl"], "equalHighs": sm["equalHighs"], "equalLows": sm["equalLows"],
         "range": sm["range"],
+        "breakers": [strip(z) for z in sm.get("breakers", [])], "ifvgs": [strip(z) for z in sm.get("ifvgs", [])],
+        "bprs": [strip(z) for z in sm.get("bprs", [])], "unicorns": [strip(z) for z in sm.get("unicorns", [])],
     }
 
 

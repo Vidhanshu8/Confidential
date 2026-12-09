@@ -26,7 +26,7 @@ export interface ChartZone {
   fromT: number;
   lo: number;
   hi: number;
-  kind: 'bull' | 'bear';
+  kind: 'bull' | 'bear' | 'neutral';
   label: string;
 }
 export interface ChartLevel {
@@ -65,7 +65,7 @@ const W = 1000; // viewBox width; the SVG stretches horizontally, strokes stay c
         }
       }
       @if (zones().length) {
-        <span><i class="sw zb"></i><i class="sw zs"></i>bullish / bearish zones (OB, FVG)</span>
+        <span><i class="sw zb"></i><i class="sw zs"></i>bullish / bearish zones (OB, FVG, breaker, IFVG, BPR, unicorn; grey = opening gap)</span>
       }
       @if (levels().length) {
         <span><i class="sw line lv"></i>key levels</span>
@@ -183,6 +183,7 @@ const W = 1000; // viewBox width; the SVG stretches horizontally, strokes stay c
     .bar.mono { fill: var(--series-1); opacity: .55; }
     .zone.bull { fill: rgba(51, 140, 237, .14); stroke: rgba(51, 140, 237, .45); stroke-width: 1; }
     .zone.bear { fill: rgba(235, 98, 99, .14); stroke: rgba(235, 98, 99, .45); stroke-width: 1; }
+    .zone.neutral { fill: rgba(140, 140, 140, .12); stroke: rgba(140, 140, 140, .45); stroke-width: 1; stroke-dasharray: 3 3; }
     .sw.zb { background: rgba(51, 140, 237, .35); } .sw.zs { background: rgba(235, 98, 99, .35); margin-left: -3px; }
     .sw.lv { background: var(--text-tertiary); }
     .sw.mono { background: var(--series-1); opacity: .55; }

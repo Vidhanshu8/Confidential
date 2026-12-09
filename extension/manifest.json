@@ -25,7 +25,7 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*", "file:///*"],
-      "js": ["src/price.js", "src/indicators.js", "src/signals.js", "src/content.js"],
+      "js": ["src/price.js", "src/indicators.js", "src/signals.js", "src/overlay.js", "src/content.js"],
       "run_at": "document_idle"
     }
   ]

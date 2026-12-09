@@ -44,7 +44,7 @@ def _hl(cs: list[dict]) -> Optional[tuple[float, float]]:
 def key_levels(candles: list[dict], base_sec: int) -> dict:
     """Returns {"levels": [{key, label, price, t}], "asian": {...}|None, "midnightOpen": float|None, ...}."""
     out: dict = {"levels": [], "asian": None, "midnightOpen": None, "dailyOpen": None, "londonOpen": None,
-                 "pdh": None, "pdl": None, "pwh": None, "pwl": None}
+                 "pdh": None, "pdl": None, "pwh": None, "pwl": None, "london": None, "ndog": None, "nwog": None}
     if len(candles) < 2:
         return out
     days: dict[date, list[dict]] = {}
@@ -71,6 +71,16 @@ def key_levels(candles: list[dict], base_sec: int) -> dict:
         out["pwh"], out["pwl"] = _hl(pw)
         add("pwh", "PWH", out["pwh"], pw[0]["t"])
         add("pwl", "PWL", out["pwl"], pw[0]["t"])
+        # New Week Opening Gap: last close of the previous week -> first open of this week (FX / gold / indices).
+        wk = [c for d in order if week(d) == this_week for c in days[d]]
+        if wk and pw[-1]["c"] != wk[0]["o"]:
+            lo, hi = sorted((pw[-1]["c"], wk[0]["o"]))
+            out["nwog"] = {"lo": lo, "hi": hi, "ce": (lo + hi) / 2, "t": wk[0]["t"]}
+    if len(order) >= 2 and base_sec < 86400:
+        prev = days[order[-2]]
+        if prev[-1]["c"] != cur[0]["o"]:   # New Day Opening Gap
+            lo, hi = sorted((prev[-1]["c"], cur[0]["o"]))
+            out["ndog"] = {"lo": lo, "hi": hi, "ce": (lo + hi) / 2, "t": cur[0]["t"]}
 
     if base_sec < 86400:
         out["dailyOpen"] = cur[0]["o"]
@@ -91,6 +101,13 @@ def key_levels(candles: list[dict], base_sec: int) -> dict:
             if lon and base_sec <= 3600:
                 out["londonOpen"] = lon["o"]
                 add("londonOpen", "London open", lon["o"], lon["t"])
+            ls = [c for c in cur if 2 <= _ny(c["t"]).hour < 5]
+            if ls and base_sec <= 3600:   # London session range: NY session's first draw on liquidity
+                hi, lo = _hl(ls)
+                out["london"] = {"high": hi, "low": lo, "complete": any(_ny(c["t"]).hour >= 5 and _ny(c["t"]).hour < 17
+                                                                         for c in cur), "t": ls[0]["t"]}
+                add("londonHigh", "London high", hi, ls[0]["t"])
+                add("londonLow", "London low", lo, ls[0]["t"])
     return out
 
 

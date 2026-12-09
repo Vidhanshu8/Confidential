@@ -349,6 +349,91 @@ instrument and emotion. It lists every rule break (broke plan, engine said NO TR
 traded around a high-impact release, traded while tilted, logged mistakes), compares clean trades with rule-breaking
 ones, and names the one thing to fix next week.
 
+## Paper trade terminal (extension popup)
+
+Click the extension icon. Nothing here places an order, and paper trades never change your balance.
+
+1. **Account**: enter your balance, currency, risk % per trade and minimum R:R (at least 1:3; the default is 3). The
+   engine then only issues setups whose final target pays at least that much **after fees and spread**. The nearer
+   TP1 is used only if it clears the minimum by itself; otherwise the target is the first external liquidity pool
+   (15m range extreme, 4h highs/lows, previous day/week high/low, or a chart pattern's measured move) that does.
+2. **This page**: the setup on the open chart, with the **safe size** for your account: units / lots, the money at
+   risk, and the widest stop your smallest tradable size allows. If the plan's stop is wider than that, the popup says
+   the trade does not fit your account.
+3. **Trade terminal**: BUY/SELL, entry, lots (or units), stop and target. *Use engine setup* fills in the plan. The
+   form shows the trade's R:R against your minimum and its risk as a % of your balance before you start it.
+4. **Open trades**: live P&L in money and R from the page's live price, and an **Exit** button. The popup closes when
+   you click the page, so the same trades, P&L, stop→target bar and Exit button are also on the on-page panel.
+   Trades close automatically when a candle reaches the stop or target. If one candle touches both, the stop is
+   assumed.
+5. **Journal and learning**: each trade stores the engine's verdict, score, checks and chart patterns at the moment you
+   opened it, plus how far it went for you (MFE) and against you (MAE). Results are split into trades *with* the
+   engine and *against* it. Closed trades feed the same weight learning as the live forward test, so the checks that
+   actually preceded your winners gain weight.
+
+**Chart patterns** are part of the plan. On the bias and levels timeframes the engine detects double tops/bottoms,
+head & shoulders (and inverse), triangles, flags and range breakouts on volume. A confirmed pattern agreeing with the
+trade (within 12 bars) scores a check, and its measured move can become the target. A confirmed pattern pointing the
+other way blocks the trade.
+
+## SMC / ICT concepts the engine uses
+
+| Concept | Where it is used |
+|---|---|
+| Market structure: swings, BOS, CHoCH | 4h bias, 5m confirmation, 1m entry trigger |
+| Order blocks, FVGs, **breaker blocks**, **inverse FVGs**, **BPRs**, **unicorns** (breaker + FVG) | 15m points of interest (POI) price must tap; 5m zones for the entry pullback |
+| Consequent encroachment (50% of an FVG), stacked zones | "High-grade POI" check |
+| Liquidity: swing highs/lows, equal highs/lows, sweeps, PDH/PDL, PWH/PWL, Asia and **London session** ranges | 15m sweep check, stop placement (stops go beyond pools), targets |
+| **Inducement** (the first pullback swing taken on the way into the POI) | Inducement check |
+| **Displacement** (large-bodied break or one that leaves an FVG) | Displacement check on the 5m break |
+| Premium / discount, OTE 62–79% | Zone and OTE checks |
+| Kill zones and **Silver Bullet** hours (03–04, 10–11, 14–15 NY) | Kill zone check |
+| NY midnight open, **Power of 3 / Judas swing** | Midnight open and PO3 checks |
+| **SMT divergence** (BTC↔ETH, gold↔silver, EUR/USD↔GBP/USD, NIFTY↔BANKNIFTY) | SMT check, when the partner market is also loaded as an instrument |
+| **NDOG / NWOG** opening gaps | Targets (gap CE and far edge) and chart overlay |
+| **Quasimodo (QM)** reversal | Chart patterns (with double tops, H&S, triangles, flags, breakouts) |
+
+An opposite-side order block, breaker, unicorn, BPR or inverse FVG sitting between entry and TP1 adds a warning to
+take partials before it. Every check has a weight that the adaptive layer tunes from graded live and paper trades.
+
+### Zones on the trading site's chart
+
+The panel's **Draw zones on chart** button draws the 15m order blocks, FVGs, breakers, inverse FVGs, BPRs, unicorns,
+opening gaps, liquidity lines (BSL/SSL, EQH/EQL), key levels and the plan's entry, stop, TP1 and TP2 over the site's
+own chart. The site's chart is a canvas the extension cannot read, so calibrate it once per site:
+
+1. Drag a box over the chart's plot area (candles only, not the axes).
+2. Click a price level near the top and type its price, then one near the bottom.
+
+The box follows the chart when the page resizes. A white line marks the live price: if it is off the chart's price
+(the chart auto-scaled or you zoomed), press **Re-align** and click the live price, or **Re-calibrate**. Zones span
+the full width because the time axis can't be read; the nearest 10 zones are shown, labelled by kind and timeframe.
+
+- **Layers**: chips under the overlay buttons switch OB, FVG, Breaker, IFVG, BPR, Unicorn, Gaps, Liquidity, Levels and
+  Trade on or off (saved per site).
+- **Tooltips**: hover a zone's ⓘ label for what it is, its range and 50% CE, distance from price, when it formed or
+  flipped, and how often it has been tested. Only the labels take the mouse; the rest of the overlay lets clicks
+  through to the chart.
+- **The plan's level** is outlined: ◎ = the zone the plan is waiting for price to reach, ✓ = the zone it is working from.
+
+**Why this call** (on-page panel): the exact reasons behind the verdict on screen.
+- One line with the decision and the rule that produced it: TAKE = score ≥ 70 and no blockers; CONSIDER = 55–69;
+  NO TRADE = a ⛔ blocker (it overrides any score) or a score below 55; WAIT = the step still missing.
+- Every blocker, then the checks **for** the trade (with the points each earned), **against / missing** (points not
+  earned), and **not counted** (no data, so they don't affect the score), then the warnings.
+- If risk or track-record rules changed the engine's verdict (e.g. TAKE → CONSIDER), it says so.
+- While a setup is locked, the reasons are the ones it **confirmed on** (saved with the setup), so they always match
+  the call shown. The latest candle's own read is shown next to them.
+- Before all four steps are done there is no score yet; the section shows the points collected so far.
+
+**Approaching-level alert**: while the plan waits for price to reach its 15m level, the panel shows a banner, plays a
+short chime and sends a desktop notification when price comes within half an ATR of the zone, and again when price
+trades into it (wait for the confirmation break; the touch alone is not an entry). It re-arms after price moves 1 ATR
+away. Sound and notifications follow the extension's notification setting.
+
+The dashboard chart also draws breakers, inverse FVGs, BPRs, unicorns (nearest one per side) and the NDOG / NWOG gaps
+(grey).
+
 ## Options (India)
 
 *Options (India)* in the nav covers NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX, BANKEX and every NSE stock with

@@ -87,6 +87,27 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     return false;
   }
 
+  // Generic backend call for the content script (pages can't call localhost themselves because of CORS / CSP).
+  if (msg.type === 'api') {
+    (async () => {
+      try {
+        const res = await fetch(`${await backendUrl()}${msg.path}`, {
+          method: msg.method || 'GET',
+          headers: { 'Content-Type': 'application/json' },
+          body: msg.body !== undefined && msg.method && msg.method !== 'GET' ? JSON.stringify(msg.body) : undefined,
+        });
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {}
+        reply({ ok: res.ok, status: res.status, body });
+      } catch (e) {
+        reply({ ok: false, error: String(e) });
+      }
+    })();
+    return true;
+  }
+
   if (msg.type === 'backendUrl') {
     backendUrl().then((url) => reply({ url }));
     return true;

@@ -24,7 +24,8 @@
       input, select { background: #111827; color: #e5e7eb; border: 1px solid #374151; border-radius: 4px; padding: 3px 5px; width: 120px; font: inherit; }
       input[type='checkbox'] { width: auto; }
       .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
-      .grid label { margin: 2px 0; } .grid input { width: 80px; }
+      .grid label { margin: 2px 0; min-width: 0; } .grid input { width: 0; flex: 1 1 60px; min-width: 0; }
+      body.embed label { flex-wrap: wrap; } body.embed label input, body.embed label select { flex: 1 1 110px; min-width: 0; }
       .err { color: #f87171; font-size: 12px; min-height: 0; }
       .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
       .pos { color: #4ade80; } .neg { color: #f87171; }

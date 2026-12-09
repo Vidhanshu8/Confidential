@@ -555,7 +555,7 @@
     root.innerHTML = `
       <style>
         :host{all:initial}
-        .p{width:300px;display:flex;flex-direction:column;max-height:calc(100vh - 32px);font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:#111827;border:1px solid #374151;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);overflow:hidden}
+        .p{position:relative;width:300px;min-width:260px;max-width:calc(100vw - 16px);min-height:160px;display:flex;flex-direction:column;max-height:calc(100vh - 32px);font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:#111827;border:1px solid #374151;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);overflow:hidden}
         .h{flex:none;display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2937;cursor:move;user-select:none}
         .h b{flex:1;font-size:13px}
         .h button{background:none;border:0;color:#9ca3af;font-size:16px;cursor:pointer;padding:0 4px}
@@ -563,6 +563,18 @@
         .b{padding:10px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b5563 transparent}
         .b::-webkit-scrollbar{width:8px}.b::-webkit-scrollbar-thumb{background:#4b5563;border-radius:4px}.b::-webkit-scrollbar-track{background:transparent}
         .min .b{display:none}
+        .min .rz{display:none}
+        .p.min{height:auto !important;min-height:0}
+        .rz{position:absolute;z-index:5}
+        .rz.w{left:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+        .rz.e{right:0;top:8px;bottom:8px;width:6px;cursor:ew-resize}
+        .rz.s{left:8px;right:8px;bottom:0;height:6px;cursor:ns-resize}
+        .rz.sw{left:0;bottom:0;width:12px;height:12px;cursor:nesw-resize}
+        .rz.se{right:0;bottom:0;width:14px;height:14px;cursor:nwse-resize;
+          background:linear-gradient(135deg,transparent 0 55%,#6b7280 55% 62%,transparent 62% 72%,#6b7280 72% 79%,transparent 79%)}
+        .rz:hover{background-color:rgba(79,140,255,.25)}
+        .p.resizing .tools iframe,.p.resizing{user-select:none}
+        .p.resizing .tools iframe{pointer-events:none}
         .sub{color:#9ca3af;font-size:11px;overflow-wrap:anywhere}
         .price{font-size:20px;font-weight:600;margin:4px 0}
         .sig{border-radius:8px;padding:8px;text-align:center;font-size:18px;font-weight:700;color:#fff;margin:8px 0 4px}
@@ -608,6 +620,9 @@
       </style>
       <div class="p">
         <div class="h"><b>Trade Signal Assistant</b><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
+        <div class="rz w" data-rz="w" title="Drag to resize · double-click to reset"></div><div class="rz e" data-rz="e" title="Drag to resize · double-click to reset"></div>
+        <div class="rz s" data-rz="s" title="Drag to resize · double-click to reset"></div><div class="rz sw" data-rz="sw" title="Drag to resize · double-click to reset"></div>
+        <div class="rz se" data-rz="se" title="Drag to resize · double-click to reset"></div>
         <div class="b"><div class="dyn"></div><div class="tools"><iframe title="Account, trade terminal and settings"></iframe></div></div>
       </div>`;
     document.documentElement.appendChild(host);
@@ -652,6 +667,7 @@
       if (e.target.closest('button')) return;
       const r = host.getBoundingClientRect();
       const dx = e.clientX - r.left, dy = e.clientY - r.top;
+      panel.classList.add('resizing');   // the embedded page would swallow mouse moves passing over it
       const move = (ev) => {
         host.style.left = Math.max(0, Math.min(innerWidth - 60, ev.clientX - dx)) + 'px';
         host.style.top = Math.max(0, Math.min(innerHeight - 30, ev.clientY - dy)) + 'px';
@@ -659,6 +675,7 @@
         fit();
       };
       const up = () => {
+        panel.classList.remove('resizing');
         fit();
         removeEventListener('mousemove', move, true);
         removeEventListener('mouseup', up, true);
@@ -676,6 +693,55 @@
     addEventListener('message', (e) => {
       if (e.source === frame.contentWindow && e.data && Number.isFinite(e.data.tsaPopupH)) frame.style.height = Math.min(4000, e.data.tsaPopupH) + 'px';
     });
+    // resize: drag the left / right / bottom edge or a bottom corner; the size is remembered, double-click resets it
+    const SIZE_KEY = 'panelSize';
+    const applySize = (sz) => {
+      panel.style.width = sz && sz.w ? sz.w + 'px' : '';
+      panel.style.height = sz && sz.h ? sz.h + 'px' : '';
+      fit();
+    };
+    get('local', SIZE_KEY).then(applySize);
+    for (const h of root.querySelectorAll('[data-rz]')) {
+      h.addEventListener('dblclick', () => { applySize(null); set('local', { [SIZE_KEY]: null }); });
+      h.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const dir = h.dataset.rz;
+        const r0 = panel.getBoundingClientRect();
+        // pin the panel by its top-left corner while resizing, so every edge moves the way it is dragged
+        host.style.left = r0.left + 'px';
+        host.style.top = r0.top + 'px';
+        host.style.right = host.style.bottom = 'auto';
+        panel.classList.add('resizing');
+        h.setPointerCapture(e.pointerId);
+        const minW = 260, maxW = innerWidth - 16, minH = 160;
+        const move = (ev) => {
+          let w = r0.width, hgt = r0.height, left = r0.left;
+          if (dir.includes('e')) w = ev.clientX - r0.left;
+          if (dir.includes('w')) { w = r0.right - ev.clientX; }
+          if (dir.includes('s')) hgt = ev.clientY - r0.top;
+          w = Math.max(minW, Math.min(maxW, w));
+          hgt = Math.max(minH, Math.min(innerHeight - r0.top - 8, hgt));
+          if (dir.includes('w')) left = Math.max(0, r0.right - w);
+          host.style.left = left + 'px';
+          panel.style.width = w + 'px';
+          if (dir.includes('s')) panel.style.height = hgt + 'px';
+          fit();
+        };
+        const up = () => {
+          panel.classList.remove('resizing');
+          h.removeEventListener('pointermove', move);
+          h.removeEventListener('pointerup', up);
+          h.removeEventListener('pointercancel', up);
+          const b = panel.getBoundingClientRect();
+          set('local', { [SIZE_KEY]: { w: Math.round(b.width), h: panel.style.height ? Math.round(b.height) : null } });
+        };
+        h.addEventListener('pointermove', move);
+        h.addEventListener('pointerup', up);
+        h.addEventListener('pointercancel', up);
+      });
+    }
+
     ui = { host, body: root.querySelector('.dyn'), panel, tools };
     render();
     fit();

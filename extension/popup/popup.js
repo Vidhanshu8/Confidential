@@ -61,11 +61,27 @@ async function api(method, path, body) {
   let j = null;
   try { j = await res.json(); } catch {}
   if (!res.ok) {
-    const err = new Error((j && (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail))) || `HTTP ${res.status}`);
+    const err = new Error(errText(j, res.status));
     err.status = res.status;
     throw err;
   }
   return j;
+}
+
+// Backend errors in plain words: validation errors come as a list ({loc, msg}); never show raw JSON.
+const FIELD = { stop: 'Stop-loss', entry: 'Entry', target: 'Target', qty: 'Size', lots: 'Size', balance: 'Amount in account',
+  riskPct: 'Risk per trade', minRR: 'Minimum reward : risk', leverage: 'Leverage', username: 'User name', password: 'Password' };
+function errText(j, status) {
+  const d = j && j.detail;
+  if (typeof d === 'string') return d;
+  if (Array.isArray(d) && d.length) {
+    return d.slice(0, 3).map((x) => {
+      const f = Array.isArray(x.loc) ? x.loc[x.loc.length - 1] : '';
+      const msg = String(x.msg || 'is not valid').replace(/^Value error, /, '').replace(/^Input should be/, 'must be');
+      return `${FIELD[f] || f}: ${msg}`;
+    }).join(' · ');
+  }
+  return status === 401 ? 'Sign in first.' : `Request failed (HTTP ${status}).`;
 }
 
 // ---------------------------------------------------------------- sign in
@@ -233,8 +249,14 @@ for (const id of ['tEntry', 'tStop', 'tTgt', 'tLots']) $(id).addEventListener('i
 $('tUse').onclick = useSetup;
 $('tOpen').onclick = async () => {
   if (!st || !st.instrumentId) return ($('tErr').textContent = 'Watch this page first and let it sync to the backend.');
-  const body = { instrumentId: st.instrumentId, direction: side, entry: Number($('tEntry').value), stop: Number($('tStop').value) };
-  if (Number($('tTgt').value) > 0) body.target = Number($('tTgt').value);
+  const entry = Number($('tEntry').value), stop = Number($('tStop').value), tgt = Number($('tTgt').value);
+  const d = side === 'LONG' ? 1 : -1, word = side === 'LONG' ? 'buy' : 'sell';
+  if (!(entry > 0)) return ($('tErr').textContent = 'Enter the entry price.');
+  if (!$('tStop').value.trim() || !(stop > 0)) return ($('tErr').textContent = 'Enter a stop-loss: every trade needs one, it is how the risk is measured. "Use engine setup" fills it in when the engine has a setup.');
+  if ((entry - stop) * d <= 0) return ($('tErr').textContent = `For a ${word} the stop-loss must be ${d > 0 ? 'below' : 'above'} the entry.`);
+  if ($('tTgt').value.trim() && (!(tgt > 0) || (tgt - entry) * d <= 0)) return ($('tErr').textContent = `For a ${word} the target must be ${d > 0 ? 'above' : 'below'} the entry (or leave it empty).`);
+  const body = { instrumentId: st.instrumentId, direction: side, entry, stop };
+  if (tgt > 0) body.target = tgt;
   const lots = Number($('tLots').value);
   if (!(lots > 0)) return ($('tErr').textContent = 'Enter the size.');
   if (st.size && st.size.lotUnits) body.lots = lots; else body.qty = lots;

@@ -389,6 +389,9 @@ account, trade terminal, open trades, your paper results and settings. Sign-in, 
 extension page embedded in the panel, so what you type there (the password especially) can't be read by the trading
 site's scripts. Nothing here places an order, and paper trades never change your balance.
 
+Drag the title bar to move the panel. Drag its left, right or bottom edge, or a bottom corner (the grip at
+bottom right), to resize it; the size is remembered, and double-clicking an edge resets it. The content scrolls inside.
+
 1. **Account**: enter your balance, currency, risk % per trade and minimum R:R (at least 1:3; the default is 3). The
    engine then only issues setups whose final target pays at least that much **after fees and spread**. The nearer
    TP1 is used only if it clears the minimum by itself; otherwise the target is the first external liquidity pool

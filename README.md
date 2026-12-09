@@ -83,6 +83,28 @@ Open http://localhost:4300
 To try it without a platform, open `extension/demo/demo.html` (simulated price, volume and order book). For `file://`
 pages enable **Allow access to file URLs** on the extension's details page.
 
+## Login
+
+Turn login on before the app is reachable from anywhere but your own PC. Add to `backend/.env` and restart the backend:
+
+```
+TSA_USER=admin
+TSA_PASSWORD=<a long password, 10+ characters>
+TSA_JWT_SECRET=<output of: python -c "import secrets; print(secrets.token_urlsafe(48))">
+```
+
+With `TSA_PASSWORD` empty the app stays open, as before. Keep `.env` private: it holds the password in plain text (it is git-ignored; on a server, `chmod 600`).
+
+- **Password:** compared in constant time on the server.
+- **Sessions:** JWTs (HS256) with `sub`, `iat`, `nbf`, `exp`, `jti`, `iss` and `aud` claims; only HS256 is accepted. They last `TSA_SESSION_DAYS` (default 7). The signing key mixes `TSA_JWT_SECRET` with the password, so a new password signs every device out. **Sign out** revokes that token.
+- **Dashboard:** the token is an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that page scripts can't read. Every page goes to `/login` until you sign in, and an expired session sends you back there.
+- **Extension:** the popup shows a **Sign in** card when the backend asks for it. Its token is kept in `chrome.storage.local` for that backend URL only and sent as `Authorization: Bearer`.
+- **API:** every `/api` call except `/api/health` and `/api/auth/*` returns 401 without a session; `/docs` and `/openapi.json` are switched off.
+- **Lockout:** after 8 wrong attempts in 15 minutes, sign-in is blocked for 5 minutes.
+- **Headers:** every response also sends `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+
+Forgot the password? It is in `backend/.env`; change it there and restart (every device is signed out).
+
 ## Getting history quickly
 
 Live history starts when you start watching, so **load history first** (Instruments page → *Load price history*):
@@ -470,6 +492,96 @@ options. The **chart decides whether and which way**; the option chain, IV, thet
   * Two or more disagreements mean WAIT.
 
 Lot sizes and expiries come from the Upstox instrument list (public). Advice only: no orders are placed.
+
+### Intraday OI flow (option-chain snapshots)
+During market hours (Mon–Fri 9:15–15:30 IST) the backend stores the option chain every 3 minutes for the nearest
+expiry of NIFTY and BANKNIFTY (ATM ± 15 strikes; set `TSA_OI_SYMBOLS` to change the list, `TSA_OI_POLL=0` to turn
+it off). Snapshots older than 10 days are deleted. From today's snapshots, `GET /api/options/{symbol}/flow` compares
+now with 5, 15 and 30 minutes ago:
+
+  * **Writing near the money:** put OI added minus call OI added at ATM ± 5 strikes (put writers = support = bullish).
+  * **Wall shifts:** the biggest put-OI strike below price and call-OI strike above it, and whether they moved.
+  * **PCR and ATM straddle trend,** and the build-up at ATM ± 2 strikes.
+  * **Bias:** bull / bear / neutral, driven by the 5m and 15m windows (30m only confirms), with the reasons.
+  * **Walled:** price boxed between a strong put wall and a strong call wall that aren't retreating, the box no wider
+    than about three times one session's expected move (ATM straddle ÷ √days to expiry), and the straddle not rising.
+    Buying CE or PE inside the box mostly pays time decay.
+
+The options analysis adds "Intraday OI flow agrees" and "Price not walled" to its checklist. The flow needs a few
+minutes of snapshots each morning before it has anything to say.
+
+### Intraday index bias (NIFTY, BANKNIFTY …)
+Index options are intraday trades on the index's own read, not the 4h-based plan used for crypto and forex.
+`GET /api/options/{symbol}/bias` scores these checks on 1m–15m data (regular session 9:15–15:30 only):
+
+| Check | Weight | Reads |
+|---|---|---|
+| Option writers (OI flow) | 20 | the 5/15/30-minute OI flow above |
+| Futures vs VWAP | 15 | near-month futures price vs its VWAP (index candles have no volume) |
+| Futures OI build-up | 12 | last 15 min: long / short build-up, short covering, long unwinding |
+| Opening range | 12 | 5m close beyond the 9:15–9:30 high / low |
+| 5m / 15m structure | 12 / 10 | BOS / CHoCH (SMC) |
+| CPR | 8 | price above the CPR top / below the bottom (narrow CPR = trend day likely) |
+| SMT vs partner index | 8 | NIFTY ↔ BANKNIFTY: one makes a new session high/low, the other doesn't |
+| 3m momentum | 6 | EMA 9 / 21 |
+| Previous day levels | 6 | above PDH / below PDL / side of PDC |
+| India VIX | 5 | change vs yesterday's close (±3 %) |
+
+Score = weighted votes over the checks that have data (−100…+100). BULLISH ≥ +30, BEARISH ≤ −30. It also gives an
+index-level entry, a stop beyond the nearest level at least 0.6 ATR(5m) away, and targets at the next levels ≥ 1R and
+≥ 2R. No new trades before 9:30 (opening range forming) or after 14:45; exit by 15:15. When price is walled the read
+says so and no option buy is suggested. Futures, India VIX and the partner index come from Upstox public candles.
+
+For index options the options analysis now uses this bias (not the top-down plan) for the direction and the levels
+the premium entry / stop / target are priced from.
+
+### Strikes: ATM and ITM to buy, hedged spreads to sell
+For index options `GET /api/options/{symbol}` returns a `menu` (shown as "Strikes" on the Options page):
+
+  * **Buy:** the ATM and the one-strike-ITM option on the bias side (CE when bullish, PE when bearish). Each is priced
+    at the index plan's levels with Black-Scholes and the strike's own IV (anchored to its market price): the premium
+    zone to buy at when the index is at the entry, the premium stop (index at the stop), T1 / T2 (index at its targets,
+    after the theta paid while waiting), R:R on premium, lots for your per-trade risk, cost per lot, theta per lot per
+    hour, and a liquidity check (bid-ask ≤ 2.5 % of the premium, some volume / OI).
+    The suggested one is ITM on expiry day, when IV is expensive or when ATM is illiquid; otherwise whichever pays more
+    on premium to T2.
+  * **Sell (always hedged, defined risk):** when price is **walled**, a bear call spread at the call wall and a bull put
+    spread at the put wall (together an iron condor); the verdict becomes "SELL (walled)" and nothing is bought.
+    With a direction, the selling version of the same view: a bull put spread below the stop (bullish) or a bear call
+    spread above it (bearish). Each shows the credit, max loss, the index level that stops it, the loss there, and how
+    much decays by 15:15 after the bid-ask cost (which is small far from expiry; it says so).
+  * Outside trade hours the menu is still built from the latest read and marked **preview**; the verdict stays NO TRADE.
+
+### India mode in the extension panel
+On a NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY / SENSEX / BANKEX chart (any site: TradingView's free chart works well,
+as do Kite and Upstox) the panel detects the index from the site label, page title or URL and switches to
+**India options**:
+
+  * The verdict (TRADE / WAIT / NO TRADE / SELL (walled), "preview" outside trade hours) and the headline.
+  * The ATM and ITM buy cards (premium zone, stop, T1 / T2, R:R, lots, theta per hour) with the suggested one
+    highlighted, and the hedged spreads to sell.
+  * Index bias and OI-flow state, WALLED with the two walls when price is boxed.
+  * "Why": every bias check with its vote and weight, then the option checklist.
+  * Key levels. With **Draw zones on chart** on, PDH / PDL / PDC, CPR, the opening range, the futures VWAP, the call /
+    put walls (layer "OI walls") and the index plan's entry / stop / targets are drawn on the site's chart. If the
+    page shows the futures (e.g. TradingView `NIFTY1!`) instead of the index, the levels are shifted by the basis.
+  * Chips to force an index or turn India mode off for the site. It refreshes every 30 s and notifies once when a new
+    TRADE or SELL (walled) call appears. The generic crypto / forex plan is still there, collapsed, below.
+
+### Forward test of the index-options read (live, real premiums)
+After each chain snapshot during market hours the backend runs the options read for NIFTY and BANKNIFTY. A live
+TRADE records **both** the ATM and the ITM card as shadow trades (so the two can be compared, ★ = the suggested one);
+a SELL (walled) records each hedged spread. One running set per index at a time.
+
+  * Exits follow the card, on the index's 1m candles: stop at the index stop; half off at T1 and the rest's stop moves
+    to the index entry; the rest at T2; everything out by 15:15. A candle touching both stop and target counts as the
+    stop. Spreads exit on a 5m close beyond their stop level, else at 15:15.
+  * Prices are real: entry = the ask at the signal (spreads: short bid − long ask); exits = the option's last traded
+    price in the first snapshot at or after the exit (≤ 7 min later). Only a strike missing from the snapshot is priced
+    with Black-Scholes, and the trade is marked "model price".
+  * `GET /api/options/forward` (and the Options page's "Forward test" card): win rate, average / total R and ₹ per lot,
+    overall, for the suggested strike only, and per index × buy ATM / buy ITM / walled spreads; the last trades.
+    `DELETE /api/options/forward` clears it. `TSA_OPT_FORWARD=0` turns recording off.
 
 ## Investing mode
 

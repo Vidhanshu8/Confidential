@@ -746,7 +746,7 @@ export interface PlanRole {
 export interface OptLeg { action: 'BUY' | 'SELL'; strike: number; kind: 'CE' | 'PE'; premium: number; ltp: number; iv: number;
   delta: number; gamma: number; theta: number; vega: number; oi: number | null }
 export interface OptionAnalysis {
-  symbol: string; verdict: 'TRADE' | 'WAIT' | 'NO TRADE' | 'CHART ONLY'; headline: string; lotSize: number; underlyingType: string;
+  symbol: string; verdict: 'TRADE' | 'WAIT' | 'NO TRADE' | 'CHART ONLY' | 'SELL (walled)'; headline: string; lotSize: number; underlyingType: string;
   instrumentId: number; spot: number; tokenSet: boolean; chainError: string | null; chainSource: 'nse' | 'upstox' | null; chainTime: string | null; volumeNote: string | null;
   expiry: { t: number; date: string; weekly: boolean; dte: number }; expiries: { t: number; date: string; weekly: boolean; dte: number }[];
   plan: { verdict: Verdict; direction: Direction | null; score: number; headline: string; entry: number | null; stop: number | null;
@@ -764,5 +764,50 @@ export interface OptionAnalysis {
   decayFor: { strike: number; kind: string; iv: number; ivSource: string };
   expiryNotes: string[]; checks: { label: string; ok: boolean | null; detail: string; hard: boolean }[];
   fundamentals: { symbol: string; verdict: string | null; quality?: number; valuation?: string; note?: string } | null;
+  indexBias?: IndexBias | null; menu?: StrikeMenu | null; flow?: OiFlow | null;
+}
+/** Intraday index bias (NIFTY, BANKNIFTY ...). */
+export interface IndexBias {
+  ok: boolean; symbol: string; live: boolean; spot: number; bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL'; score: number; coverage: number;
+  regime: 'walled' | 'trend' | 'unclear'; headline: string; gates: string[]; blocked: boolean; atr5: number;
+  checks: { key: string; label: string; vote: number | null; weight: number; detail: string }[];
+  levels: { name: string; price: number }[];
+  plan: { direction: Direction; entry: number; stop: number; stopAt: string; tp1: number; tp1At: string; tp2: number; tp2At: string;
+    rr1: number | null; rr2: number | null; blockedBy: { name: string; price: number } | null } | null;
+  day: { vwapIndex: number | null; basis: number; futBuildUp: string | null; vix: number | null; gap: number | null;
+    cpr: { p: number; bc: number; tc: number; widthPct: number } | null; openingRange: { h: number; l: number; complete: boolean } | null };
+  rule: { biasAt: number; noNewAfter: string; exitBy: string };
+}
+export interface BuyCard {
+  tag: 'ATM' | 'ITM'; strike: number; kind: 'CE' | 'PE'; label: string; ltp: number; bid: number | null; ask: number | null; iv: number; delta: number;
+  entry: number; entryZone: [number, number]; stop: number; tp1: number; tp2: number; rr1: number; rr2: number; riskPerLot: number; lots: number | null;
+  costPerLot: number; thetaPerHourLot: number; timeValue: number; oi: number | null; volume: number | null; spreadPct: number | null;
+  liquid: boolean; illiquid: string | null; tp1At?: string; tp2At?: string; stopAt?: string; indexEntry?: number; indexStop?: number;
+  indexTp1?: number; indexTp2?: number;
+}
+export interface SellSpread {
+  name: string; label: string; legs: { action: 'BUY' | 'SELL'; strike: number; kind: 'CE' | 'PE'; premium: number; delta: number }[];
+  credit: number; width: number; creditPerLot: number; maxLossPerLot: number; stopIndex: number; lossAtStopPerLot: number;
+  decayByExitPerLot: number; rr: number | null; lots: number | null; breakeven: number; shortDelta: number; liquid: boolean; warning?: string;
+}
+export interface StrikeMenu {
+  buy: BuyCard[]; sell: SellSpread[]; notes: string[]; step: number; preview: boolean;
+  pick: { side: 'buy' | 'sell'; label: string | null; tag?: string; why: string } | null;
+}
+export interface OiFlow {
+  ok: boolean; error?: string; warming?: string | null; bias?: 'bull' | 'bear' | 'neutral'; score?: number; reasons?: string[]; snapshots?: number;
+  walled?: { walled: boolean; support: number | null; resistance: number | null; note: string; width?: number; dayMove?: number };
+}
+/** Live forward test of the index-options read: shadow trades graded on real premiums. */
+export interface OptFwdStats { n: number; winRate?: number; avgR?: number; totalR?: number; pnlPerLot?: number }
+export interface OptFwdTrade {
+  id: number; symbol: string; expiry: string; side: 'buy' | 'sell'; tag: string; label: string; direction: string | null; opened_t: number;
+  entry: number; risk: number; stop_idx: number | null; tp1_idx: number | null; tp2_idx: number | null; lot: number; picked: number;
+  score: number | null; status: 'open' | 'closed'; closed_t: number | null; exit: number | null; exit_reason: string | null;
+  half_exit: number | null; pnl_lot: number | null; r: number | null; price_source: string | null;
+}
+export interface OptForward {
+  summary: { overall: OptFwdStats; picked: OptFwdStats; groups: Record<string, OptFwdStats>; open: number };
+  trades: OptFwdTrade[]; running: boolean;
 }
 export interface OptQuote { ltp: number | null; oi: number | null; prevOi: number | null; volume: number | null; ivDec: number | null }

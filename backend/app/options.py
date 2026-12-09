@@ -458,3 +458,200 @@ def parse_nse_chain(payload: dict, expiry_date: str) -> tuple[list[dict], Option
         if row["ce"]["ltp"] or row["pe"]["ltp"] or row["ce"]["oi"] or row["pe"]["oi"]:
             out.append(row)
     return out, spot, rec.get("timestamp")
+
+
+# ---------------------------------------------------------------- intraday strike menu (index options)
+SESSION_HOURS = 6.25
+
+
+def _strike_step(chain: dict) -> float:
+    ks = [r["strike"] for r in chain["rows"]]
+    ai = next((i for i, k in enumerate(ks) if k == chain["atmStrike"]), 0)
+    near = ks[max(0, ai - 3): ai + 4]
+    return min((b - a for a, b in zip(near, near[1:]) if b > a), default=50)
+
+
+def _leg(chain: dict, strike: float, kind: str, t: float) -> Optional[dict]:
+    side = _side_at(chain, strike, kind)
+    if not side or not side.get("ltp"):
+        return None
+    iv = side.get("ivDec") or chain.get("atmIv")
+    if not iv:
+        return None
+    ltp, bid, ask = side["ltp"], side.get("bid"), side.get("ask")
+    spread = (ask - bid) if bid and ask and ask >= bid else None
+    return {"strike": strike, "kind": kind, "ltp": ltp, "bid": bid, "ask": ask, "iv": iv, "oi": side.get("oi"),
+            "volume": side.get("volume"), "key": side.get("key"),
+            "spreadPct": 100 * spread / ltp if spread is not None and ltp else None,
+            **greeks(chain["spot"], strike, t, iv, kind)}
+
+
+def _liquid(leg: dict) -> tuple[bool, Optional[str]]:
+    if leg["spreadPct"] is not None and leg["spreadPct"] > 2.5:
+        return False, f"wide bid-ask ({leg['spreadPct']:.1f}% of the premium)"
+    if (leg.get("volume") or 0) < 500 and (leg.get("oi") or 0) < 1000:
+        return False, "thin volume and OI"
+    return True, None
+
+
+def _buy_card(tag: str, leg: dict, u: dict, chain: dict, expiry_ms: int, now_ms: int, lot: int,
+              risk_amount: Optional[float], eta_min: float) -> dict:
+    """One option to buy, priced from the index plan u = {entry, stop, tp1, tp2}."""
+    s, k, kind, iv = chain["spot"], leg["strike"], leg["kind"], leg["iv"]
+    t_now = years_to(expiry_ms, now_ms)
+    t_stop = years_to(expiry_ms, now_ms + int(eta_min * 0.5 * 60_000))   # a stop is usually hit sooner
+    t_tgt = years_to(expiry_ms, now_ms + int(eta_min * 60_000))
+    model_now = bs(s, k, t_now, iv, kind)
+    adj = leg["ltp"] - model_now          # keep the market's price level; the model only supplies the changes
+    px = lambda S, t: max(0.05, bs(S, k, t, iv, kind) + adj)  # noqa: E731
+    # Everything is priced at the plan's INDEX levels: entry = the premium when the index is at the plan entry
+    # (plus half the bid-ask), so entry, stop and targets are on one consistent scale.
+    half = (leg["ask"] - leg["bid"]) / 2 if leg["bid"] and leg["ask"] and leg["ask"] >= leg["bid"] else 0.0
+    entry = px(u["entry"], t_now) + half
+    wiggle = 0.1 * abs(u["entry"] - u["stop"])
+    zone = sorted([px(u["entry"] - wiggle, t_now) + half, px(u["entry"] + wiggle, t_now) + half])
+    stop, tp1, tp2 = px(u["stop"], t_stop), px(u["tp1"], t_tgt), px(u["tp2"], t_tgt)
+    risk_u = max(0.05, entry - stop)
+    risk_lot = risk_u * lot
+    ok, why_not = _liquid(leg)
+    theta_hr_lot = leg["theta"] * YEAR_DAYS / 252 / SESSION_HOURS * lot   # calendar theta spread over trading hours
+    return {"tag": tag, "action": "BUY", "strike": k, "kind": kind, "label": f"{k:g} {kind}",
+            "ltp": leg["ltp"], "bid": leg["bid"], "ask": leg["ask"], "iv": iv, "delta": leg["delta"],
+            "entry": entry, "entryZone": zone, "stop": stop, "tp1": tp1, "tp2": tp2,
+            "rr1": (tp1 - entry) / risk_u, "rr2": (tp2 - entry) / risk_u, "riskPerLot": risk_lot,
+            "lots": int(risk_amount // risk_lot) if risk_amount and risk_lot > 0 else None, "lotSize": lot,
+            "costPerLot": entry * lot, "thetaPerHourLot": theta_hr_lot, "timeValue": max(0.0, leg["ltp"] - max(
+                0.0, (s - k) if kind == "CE" else (k - s))),
+            "oi": leg["oi"], "volume": leg["volume"], "spreadPct": leg["spreadPct"], "liquid": ok, "illiquid": why_not}
+
+
+def _credit_spread(name: str, short_k: float, kind: str, chain: dict, step: float, expiry_ms: int, now_ms: int,
+                   exit_ms: int, lot: int, risk_amount: Optional[float], stop_index: float, width_steps: int = 2) -> Optional[dict]:
+    """Sell short_k, buy the strike width_steps further out (defined risk). Stop = index beyond stop_index."""
+    t = years_to(expiry_ms, now_ms)
+    far = short_k + width_steps * step if kind == "CE" else short_k - width_steps * step
+    sl, bl = _leg(chain, short_k, kind, t), _leg(chain, far, kind, t)
+    if not sl or not bl:
+        return None
+    sell_p = sl["bid"] or sl["ltp"]
+    buy_p = bl["ask"] or bl["ltp"]
+    credit = sell_p - buy_p
+    if credit <= 0:
+        return None
+    width = abs(far - short_k)
+    adj_s, adj_b = sl["ltp"] - bs(chain["spot"], short_k, t, sl["iv"], kind), bl["ltp"] - bs(chain["spot"], far, t, bl["iv"], kind)
+
+    def value(S, ms):
+        tt = years_to(expiry_ms, ms)
+        return max(0.0, (bs(S, short_k, tt, sl["iv"], kind) + adj_s) - (bs(S, far, tt, bl["iv"], kind) + adj_b))
+
+    at_stop = min(width, value(stop_index, now_ms + 30 * 60_000))
+    hold_end = exit_ms if exit_ms - now_ms > 15 * 60_000 else now_ms + int(SESSION_HOURS * 3_600_000)  # preview: a session
+    at_close = value(chain["spot"], hold_end)                  # price unchanged until the intraday exit
+    loss_lot = max(0.05, at_stop - credit) * lot
+    gain_lot = max(0.0, credit - at_close) * lot
+    ok1, w1 = _liquid(sl)
+    return {"name": name, "legs": [{"action": "SELL", "strike": short_k, "kind": kind, "premium": sell_p, "delta": sl["delta"],
+                                    "oi": sl["oi"]},
+                                   {"action": "BUY", "strike": far, "kind": kind, "premium": buy_p, "delta": bl["delta"]}],
+            "label": f"SELL {short_k:g} {kind} / BUY {far:g} {kind}", "credit": credit, "width": width,
+            "maxLossPerLot": (width - credit) * lot, "creditPerLot": credit * lot,
+            "stopIndex": stop_index, "valueAtStop": at_stop, "lossAtStopPerLot": loss_lot,
+            "decayByExitPerLot": gain_lot, "rr": gain_lot / loss_lot if loss_lot else None,
+            "lots": int(risk_amount // loss_lot) if risk_amount and loss_lot > 0 else None, "lotSize": lot,
+            "shortDelta": sl["delta"], "liquid": ok1, "illiquid": w1,
+            "breakeven": short_k + credit if kind == "CE" else short_k - credit}
+
+
+def strike_menu(direction: Optional[str], u: Optional[dict], chain: dict, expiry_ms: int, now_ms: int, lot: int,
+                risk_amount: Optional[float], ivr: dict, walled: Optional[dict], atr5: float, exit_ms: int,
+                eta_min: float = 60) -> dict:
+    """Intraday index options: an ATM and a one-strike-ITM option to buy (when there's a direction), and hedged
+    credit spreads to sell (at the OI walls when price is walled; on the side opposite the bias otherwise).
+    u: the index plan {entry, stop, tp1, tp2}."""
+    s = chain["spot"]
+    step = _strike_step(chain)
+    t = years_to(expiry_ms, now_ms)
+    dte = chain["dte"]
+    out: dict = {"buy": [], "sell": [], "pick": None, "notes": [], "step": step}
+    is_walled = bool(walled and walled.get("walled"))
+
+    if direction and u and not is_walled:
+        kind = "CE" if direction == "LONG" else "PE"
+        atm = chain["atmStrike"]
+        itm = atm - step if kind == "CE" else atm + step
+        for tag, k in (("ATM", atm), ("ITM", itm)):
+            leg = _leg(chain, k, kind, t)
+            if leg:
+                out["buy"].append(_buy_card(tag, leg, u, chain, expiry_ms, now_ms, lot, risk_amount, eta_min))
+        if out["buy"]:
+            # ITM when time value is expensive (expiry day, rich IV) or ATM is illiquid; ATM otherwise (cheaper, more gamma).
+            by = {c["tag"]: c for c in out["buy"]}
+            prefer_itm = dte <= 1 or ivr.get("state") == "expensive" or ("ATM" in by and not by["ATM"]["liquid"])
+            if prefer_itm:
+                pick = by.get("ITM") or out["buy"][0]
+                why = ("expiry is near: ITM carries less time value to lose" if dte <= 1 else
+                       "IV is expensive: ITM has less inflated time value" if ivr.get("state") == "expensive" else
+                       "ATM is illiquid")
+            else:
+                liquid = [c for c in out["buy"] if c["liquid"]] or out["buy"]
+                pick = max(liquid, key=lambda c: (round(c["rr2"], 1), c["tag"] == "ATM"))
+                why = (f"{pick['tag']} pays more on premium ({pick['rr2']:.2f}R to T2)" if len(liquid) > 1 else
+                       f"{pick['tag']} is the liquid one")
+            out["pick"] = {"side": "buy", "label": pick["label"], "tag": pick["tag"], "why": why}
+            if pick["rr1"] < 1:
+                out["notes"].append(f"{pick['label']}: the first target pays only {pick['rr1']:.2f}R on premium.")
+
+    # Selling: always hedged (a far leg caps the loss); intraday, exit by 15:15.
+    wall_c = walled and walled.get("resistance")
+    wall_p = walled and walled.get("support")
+    buf = 0.25 * atr5
+    if is_walled:
+        if wall_c:
+            sp = _credit_spread("Bear call spread at the call wall", wall_c, "CE", chain, step, expiry_ms, now_ms,
+                                exit_ms, lot, risk_amount, wall_c + buf)
+            if sp:
+                out["sell"].append(sp)
+        if wall_p:
+            sp = _credit_spread("Bull put spread at the put wall", wall_p, "PE", chain, step, expiry_ms, now_ms,
+                                exit_ms, lot, risk_amount, wall_p - buf)
+            if sp:
+                out["sell"].append(sp)
+        if len(out["sell"]) == 2:
+            c = sum(x["creditPerLot"] for x in out["sell"])
+            out["notes"].append(f"Both together are an iron condor: ₹{c:,.0f} credit per lot while price stays between "
+                                f"{wall_p:g} and {wall_c:g}.")
+        out["pick"] = {"side": "sell", "label": " + ".join(x["label"] for x in out["sell"]) or None,
+                       "why": "price is walled: writers defend both sides, so time decay favours the seller"}
+    elif direction and u:
+        # The selling version of the same view: sell the side the bias says price won't reach.
+        stop_dist = abs(u["entry"] - u["stop"])
+        if direction == "LONG":
+            stop_i = s - stop_dist
+            k = max((r["strike"] for r in chain["rows"] if r["strike"] <= min(stop_i, s - step)), default=None)
+            if k:
+                sp = _credit_spread("Bull put spread below the stop", k, "PE", chain, step, expiry_ms, now_ms, exit_ms,
+                                    lot, risk_amount, stop_i - buf)
+                if sp:
+                    out["sell"].append(sp)
+        else:
+            stop_i = s + stop_dist
+            k = min((r["strike"] for r in chain["rows"] if r["strike"] >= max(stop_i, s + step)), default=None)
+            if k:
+                sp = _credit_spread("Bear call spread above the stop", k, "CE", chain, step, expiry_ms, now_ms, exit_ms,
+                                    lot, risk_amount, stop_i + buf)
+                if sp:
+                    out["sell"].append(sp)
+        if out["sell"] and ivr.get("state") == "expensive" and out["pick"]:
+            out["notes"].append("IV is expensive: the credit spread collects that rich premium instead of paying it.")
+    if direction and u and abs(u["entry"] - s) > 0.5 * abs(u["entry"] - u["stop"]):
+        out["notes"].append(f"The chain's spot {s:,.1f} differs from the plan's entry {u['entry']:,.1f}: premiums are "
+                            "priced at the plan's index levels (re-read when the index gets there).")
+    for sp in out["sell"]:
+        if sp["decayByExitPerLot"] < 0.1 * sp["creditPerLot"]:
+            sp["warning"] = (f"Only ₹{sp['decayByExitPerLot']:,.0f}/lot of decay by 15:15 after the bid-ask cost, "
+                             f"with {dte:.0f} days to expiry: intraday selling this far from expiry earns little.")
+    if out["sell"]:
+        out["notes"].append("Selling needs margin (hedged spreads need far less than naked options). Exit by 15:15; "
+                            "stop when the index closes a 5m candle beyond the stop level.")
+    return out

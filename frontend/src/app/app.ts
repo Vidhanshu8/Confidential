@@ -3,12 +3,16 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { filter, map } from 'rxjs';
 import { RiskBanner } from './components/risk-banner';
+import { AuthService } from './auth/auth';
 
 @Component({
   selector: 'app-root',
   imports: [RouterOutlet, RouterLink, RouterLinkActive, RiskBanner],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
+    @if (onLogin()) {
+      <main><router-outlet /></main>
+    } @else {
     <header>
       <a routerLink="/" class="brand"><span class="logo">▲▼</span> Trade Signal Assistant</a>
       <div class="modes" role="tablist">
@@ -33,6 +37,9 @@ import { RiskBanner } from './components/risk-banner';
           <a routerLink="/settings" routerLinkActive="on">Settings</a>
         }
       </nav>
+      @if (auth.status()?.enabled && auth.status()?.authenticated) {
+        <button class="btn out" (click)="signOut()" [title]="'Signed in as ' + auth.status()?.user">Sign out</button>
+      }
     </header>
     @if (!investing()) {
       <app-risk-banner />
@@ -41,6 +48,7 @@ import { RiskBanner } from './components/risk-banner';
       <router-outlet />
     </main>
     <footer>Analysis and suggestions only, not financial advice. This app never places trades or orders. No setup or stock is certain: size every position so being wrong is affordable.</footer>
+    }
   `,
   styles: `
     header { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; padding: 10px 24px; background: var(--surface-2); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
@@ -53,11 +61,23 @@ import { RiskBanner } from './components/risk-banner';
     nav a { color: var(--text-secondary); text-decoration: none; padding: 6px 10px; border-radius: 6px; }
     nav a.on, nav a:hover { color: var(--text-primary); background: var(--surface-3); }
     main { max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px; }
+    .out { margin-left: auto; padding: 5px 12px; font-size: 13px; }
     footer { text-align: center; color: var(--text-tertiary); font-size: 12px; padding: 16px; border-top: 1px solid var(--border); }
   `,
 })
 export class App {
   private router = inject(Router);
+  auth = inject(AuthService);
+  private url = toSignal(
+    this.router.events.pipe(filter((e) => e instanceof NavigationEnd), map((e) => (e as NavigationEnd).urlAfterRedirects)),
+    { initialValue: location.pathname },
+  );
+  onLogin = () => this.url().startsWith('/login');
+
+  async signOut() {
+    await this.auth.logout();
+    await this.router.navigate(['/login']);
+  }
   investing = toSignal(
     this.router.events.pipe(
       filter((e) => e instanceof NavigationEnd),

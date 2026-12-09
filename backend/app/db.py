@@ -147,6 +147,19 @@ CREATE TABLE IF NOT EXISTS paper_trades (
   mfe_r REAL, mae_r REAL
 );
 CREATE INDEX IF NOT EXISTS paper_by_status ON paper_trades(instrument_id, status);
+CREATE TABLE IF NOT EXISTS opt_fwd (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, expiry TEXT NOT NULL, expiry_ms INTEGER NOT NULL,
+  side TEXT NOT NULL, tag TEXT NOT NULL, label TEXT NOT NULL, direction TEXT, legs TEXT NOT NULL, opened_t INTEGER NOT NULL,
+  entry REAL NOT NULL, risk REAL NOT NULL, stop_idx REAL, tp1_idx REAL, tp2_idx REAL, be_idx REAL, lot INTEGER NOT NULL,
+  picked INTEGER NOT NULL DEFAULT 0, score INTEGER, spot REAL, checks TEXT,
+  status TEXT NOT NULL DEFAULT 'open', closed_t INTEGER, exit REAL, exit_idx REAL, exit_reason TEXT, half_t INTEGER,
+  half_exit REAL, pnl_unit REAL, pnl_lot REAL, r REAL, price_source TEXT
+);
+CREATE INDEX IF NOT EXISTS opt_fwd_by_status ON opt_fwd(symbol, status);
+CREATE TABLE IF NOT EXISTS oi_snaps (
+  symbol TEXT NOT NULL, expiry TEXT NOT NULL, t INTEGER NOT NULL, spot REAL NOT NULL, src TEXT, rows TEXT NOT NULL,
+  PRIMARY KEY (symbol, expiry, t)
+);
 """
 
 MIGRATIONS = [
@@ -594,3 +607,68 @@ def paper_update(tid: int, **fields) -> None:
 def paper_delete(tid: int) -> bool:
     with _lock, conn() as c:
         return c.execute("DELETE FROM paper_trades WHERE id = ?", (tid,)).rowcount > 0
+
+
+# ---------- option-chain snapshots (intraday OI flow) ----------
+def oi_snap_add(symbol: str, expiry: str, t: int, spot: float, src: str, rows: list[dict]) -> bool:
+    if not rows or not spot:
+        return False
+    with _lock, conn() as c:
+        c.execute("INSERT OR REPLACE INTO oi_snaps (symbol, expiry, t, spot, src, rows) VALUES (?,?,?,?,?,?)",
+                  (symbol.upper(), expiry, t, spot, src, json.dumps(rows, separators=(",", ":"))))
+    return True
+
+
+def oi_snaps(symbol: str, expiry: str, since_ms: int = 0) -> list[dict]:
+    rs = conn().execute("SELECT t, spot, src, rows FROM oi_snaps WHERE symbol = ? AND expiry = ? AND t >= ? ORDER BY t",
+                        (symbol.upper(), expiry, since_ms)).fetchall()
+    return [{"t": r["t"], "spot": r["spot"], "src": r["src"], "rows": json.loads(r["rows"])} for r in rs]
+
+
+def oi_snap_prune(before_ms: int) -> int:
+    with _lock, conn() as c:
+        return c.execute("DELETE FROM oi_snaps WHERE t < ?", (before_ms,)).rowcount
+
+
+# ---------- index-options forward test (shadow trades on real premiums) ----------
+OPTFWD_COLS = ["symbol", "expiry", "expiry_ms", "side", "tag", "label", "direction", "legs", "opened_t", "entry", "risk",
+               "stop_idx", "tp1_idx", "tp2_idx", "be_idx", "lot", "picked", "score", "spot", "checks"]
+
+
+def _optfwd_row(r) -> dict:
+    d = dict(r)
+    d["legs"] = json.loads(d["legs"]) if d.get("legs") else []
+    d["checks"] = json.loads(d["checks"]) if d.get("checks") else []
+    return d
+
+
+def optfwd_add(t: dict) -> int:
+    vals = [json.dumps(t[c]) if c in ("legs", "checks") else t.get(c) for c in OPTFWD_COLS]
+    with _lock, conn() as c:
+        cur = c.execute(f"INSERT INTO opt_fwd ({', '.join(OPTFWD_COLS)}) VALUES ({', '.join('?' * len(OPTFWD_COLS))})", vals)
+        return int(cur.lastrowid)
+
+
+def optfwd_list(symbol: Optional[str] = None, status: Optional[str] = None, limit: int = 1000) -> list[dict]:
+    q, args = "SELECT * FROM opt_fwd WHERE 1=1", []
+    if symbol:
+        q += " AND symbol = ?"
+        args.append(symbol.upper())
+    if status:
+        q += " AND status = ?"
+        args.append(status)
+    q += " ORDER BY opened_t DESC, id DESC LIMIT ?"
+    args.append(limit)
+    return [_optfwd_row(r) for r in conn().execute(q, args).fetchall()]
+
+
+def optfwd_close(tid: int, **fields) -> None:
+    keys = [k for k in fields if k in ("status", "closed_t", "exit", "exit_idx", "exit_reason", "half_t", "half_exit",
+                                       "pnl_unit", "pnl_lot", "r", "price_source")]
+    with _lock, conn() as c:
+        c.execute(f"UPDATE opt_fwd SET {', '.join(k + ' = ?' for k in keys)} WHERE id = ?", [fields[k] for k in keys] + [tid])
+
+
+def optfwd_clear() -> int:
+    with _lock, conn() as c:
+        return c.execute("DELETE FROM opt_fwd").rowcount

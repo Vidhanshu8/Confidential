@@ -156,6 +156,9 @@ export class Api {
   forward(instrumentId?: number) {
     return this.get<import('./models').ForwardResult>('/forward' + (instrumentId ? `?instrumentId=${instrumentId}` : ''));
   }
+  optionsForward(symbol?: string) {
+    return this.get<import('./models').OptForward>('/options/forward', symbol ? { symbol } : undefined);
+  }
   optionSymbols() { return this.get<{ indices: string[]; stocks: string[]; tokenSet: boolean }>('/options/symbols'); }
   options(symbol: string, expiry?: string) {
     return this.get<import('./models').OptionAnalysis>('/options/' + encodeURIComponent(symbol), expiry ? { expiry } : undefined);

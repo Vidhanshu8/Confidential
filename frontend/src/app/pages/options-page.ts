@@ -4,7 +4,7 @@ import { RouterLink } from '@angular/router';
 import { Api } from '../api';
 import { errText } from '../components/sizing-panel';
 import { fmtNum } from '../format';
-import { OptionAnalysis } from '../models';
+import { OptForward, OptionAnalysis } from '../models';
 
 /** Indian options: the chart decides direction; the option chain, IV, theta and expiry decide the contract. */
 @Component({
@@ -27,11 +27,13 @@ import { OptionAnalysis } from '../models';
         <button class="btn" (click)="load()" [disabled]="busy()">{{ busy() ? 'Loading…' : 'Refresh' }}</button>
       </div>
     </div>
-    <p class="muted intro">The chart (top-down SMC/ICT on the underlying, plus chart patterns) decides <b>whether</b> and <b>which way</b>.
-      The option chain, IV, theta and the expiry decide <b>which contract</b>, at what premium to exit, and how many lots. Advice only: nothing is sent to a broker.</p>
+    <p class="muted intro">Index options (NIFTY, BANKNIFTY …) are read <b>intraday</b>: option writers' OI flow, futures VWAP and OI, the opening range,
+      fast structure, CPR, VIX and NIFTY↔BANKNIFTY divergence decide <b>which way</b>; the chain, IV and theta decide <b>which strike</b> (ATM and ITM shown),
+      and when price is walled between OI walls it says so and shows the selling side. Stock options use the chart's top-down plan.
+      Advice only: nothing is sent to a broker.</p>
     @if (err()) { <p class="neg">{{ err() }}</p> }
     @if (a(); as a) {
-      <div class="card hero" [class.go]="a.verdict === 'TRADE'" [class.stop]="a.verdict === 'NO TRADE'">
+      <div class="card hero" [class.go]="a.verdict === 'TRADE'" [class.stop]="a.verdict === 'NO TRADE'" [class.sell]="a.verdict === 'SELL (walled)'">
         <div class="row between">
           <div><span class="muted">{{ a.symbol }} · spot {{ fmtNum(a.spot) }} · lot {{ a.lotSize }} · expiry {{ a.expiry.date }} ({{ a.expiry.dte.toFixed(1) }} days)</span>
             <div class="verdict">{{ a.verdict }}</div>
@@ -40,7 +42,43 @@ import { OptionAnalysis } from '../models';
         </div>
       </div>
 
-      @if (a.recommendation; as r) {
+      @if (a.menu; as m) {
+        <div class="card">
+          <h2>Strikes{{ m.preview ? ' · preview (outside trade hours)' : '' }}</h2>
+          @if (m.pick) { <p class="small"><b>Suggested: {{ m.pick.side === 'buy' ? 'BUY ' + a.symbol + ' ' + m.pick.label : m.pick.label }}</b> · {{ m.pick.why }}</p> }
+          @if (m.buy.length) {
+            <div class="cards">
+              @for (c of m.buy; track c.tag) {
+                <div class="opt" [class.picked]="m.pick?.label === c.label">
+                  <div class="row between"><b>BUY {{ a.symbol }} {{ c.label }}</b><span class="tag">{{ c.tag }}{{ m.pick?.label === c.label ? ' · suggested' : '' }}</span></div>
+                  <div class="muted small">now ₹{{ fmtNum(c.ltp) }} · delta {{ c.delta.toFixed(2) }} · IV {{ (c.iv * 100).toFixed(1) }}% · time value ₹{{ fmtNum(c.timeValue) }}</div>
+                  <div class="levels">
+                    <div><span class="muted">Buy at</span><b>₹{{ fmtNum(c.entryZone[0]) }}–{{ fmtNum(c.entryZone[1]) }}</b><span class="muted small">index {{ fmtNum(c.indexEntry) }}</span></div>
+                    <div><span class="muted">Stop</span><b class="neg">₹{{ fmtNum(c.stop) }}</b><span class="muted small">index {{ fmtNum(c.indexStop) }} {{ c.stopAt }}</span></div>
+                    <div><span class="muted">T1</span><b class="pos">₹{{ fmtNum(c.tp1) }}</b><span class="muted small">{{ c.rr1.toFixed(2) }}R · {{ c.tp1At }}</span></div>
+                    <div><span class="muted">T2</span><b class="pos">₹{{ fmtNum(c.tp2) }}</b><span class="muted small">{{ c.rr2.toFixed(2) }}R · {{ c.tp2At }}</span></div>
+                  </div>
+                  <div class="small">{{ c.lots ?? '–' }} lot(s) of {{ a.lotSize }} · risk ₹{{ fmtNum(c.riskPerLot) }}/lot · cost ₹{{ fmtNum(c.costPerLot) }}/lot ·
+                    theta ₹{{ fmtNum(-c.thetaPerHourLot) }}/lot per hour</div>
+                  @if (!c.liquid) { <div class="small warn-t">▲ {{ c.illiquid }}</div> }
+                </div>
+              }
+            </div>
+          }
+          @if (m.sell.length) {
+            <h3>Selling (hedged spreads)</h3>
+            @for (x of m.sell; track x.label) {
+              <div class="opt">
+                <div class="row between"><b>{{ x.label }}</b><span class="tag">{{ x.name }}</span></div>
+                <div class="small">Credit ₹{{ fmtNum(x.creditPerLot) }}/lot · max loss ₹{{ fmtNum(x.maxLossPerLot) }}/lot · exit if the index closes a 5m candle beyond {{ fmtNum(x.stopIndex) }}
+                  (≈ ₹{{ fmtNum(x.lossAtStopPerLot) }}/lot) · decay by 15:15 ≈ ₹{{ fmtNum(x.decayByExitPerLot) }}/lot · {{ x.lots ?? '–' }} lot(s) · short delta {{ x.shortDelta.toFixed(2) }}</div>
+                @if (x.warning) { <div class="small warn-t">▲ {{ x.warning }}</div> }
+              </div>
+            }
+          }
+          @for (n of m.notes; track $index) { <p class="small muted">{{ n }}</p> }
+        </div>
+      } @else if (a.recommendation; as r) {
         @if (r.legs.length) {
           <div class="card">
             <h2>The trade · {{ r.structure }}</h2>
@@ -82,6 +120,24 @@ import { OptionAnalysis } from '../models';
           }
           @if (a.volumeNote) { <p class="muted small">{{ a.volumeNote }}</p> }
         </div>
+        @if (a.indexBias; as b) {
+        <div class="card">
+          <h2>Index bias · intraday · <span [class.pos]="b.bias === 'BULLISH'" [class.neg]="b.bias === 'BEARISH'">{{ b.bias }} {{ b.score > 0 ? '+' : '' }}{{ b.score }}</span></h2>
+          <p class="muted small">Weighted votes over the checks with data ({{ b.coverage }}% of the weight); ±{{ b.rule.biasAt }} calls a direction.
+            No new trades after {{ b.rule.noNewAfter }}, exit by {{ b.rule.exitBy }}.</p>
+          @for (g of b.gates; track $index) { <p class="small warn-t">▲ {{ g }}</p> }
+          @for (c of b.checks; track c.key) {
+            <div class="chk"><span [class]="c.vote === 1 ? 'pos' : c.vote === -1 ? 'neg' : 'muted'">{{ c.vote === 1 ? '▲' : c.vote === -1 ? '▼' : c.vote === 0 ? '•' : '–' }}</span>
+              <div><b>{{ c.label }}</b> <span class="muted small">w{{ c.weight }}</span><div class="muted small">{{ c.detail }}</div></div></div>
+          }
+          @if (b.plan; as p) {
+            <p class="small">Index plan: <b>{{ p.direction }}</b> at {{ fmtNum(p.entry) }} · stop {{ fmtNum(p.stop) }} ({{ p.stopAt }}) ·
+              T1 {{ fmtNum(p.tp1) }} ({{ p.tp1At }}, {{ p.rr1?.toFixed(1) }}R) · T2 {{ fmtNum(p.tp2) }} ({{ p.tp2At }}, {{ p.rr2?.toFixed(1) }}R)</p>
+          }
+          <h3>Levels</h3>
+          <p class="small">@for (l of b.levels; track l.name) { <span class="lvl" [class.above]="l.price > b.spot">{{ l.name }} {{ fmtNum(l.price) }}</span> }</p>
+        </div>
+        } @else {
         <div class="card">
           <h2>Underlying · top-down</h2>
           @for (r of a.plan.roles ?? []; track r.role) {
@@ -101,6 +157,7 @@ import { OptionAnalysis } from '../models';
             <p class="small">{{ f.verdict ? f.verdict + (f.valuation ? ' · ' + f.valuation : '') : f.note }}</p>
           }
         </div>
+        }
       </div>
 
       <div class="grid2">
@@ -118,6 +175,13 @@ import { OptionAnalysis } from '../models';
               ATM IV {{ c.atmIv ? (c.atmIv * 100).toFixed(1) + '%' : '–' }}{{ c.skew != null ? ' · put skew ' + c.skew.toFixed(1) + ' pts' : '' }}.
               ATM build-up: calls {{ c.buildUp.ce ?? '–' }}, puts {{ c.buildUp.pe ?? '–' }}. Fresh writing: calls at {{ c.freshCallWriting ?? '–' }}, puts at {{ c.freshPutWriting ?? '–' }}.</p>
             @for (n of c.notes; track $index) { <p class="small">• {{ n }}</p> }
+            @if (a.flow; as f) {
+              <h3>Intraday OI flow{{ f.bias ? ' · ' + f.bias : '' }}</h3>
+              @if (f.ok && !f.warming) {
+                @for (r of f.reasons ?? []; track $index) { <p class="small">• {{ r }}</p> } @empty { <p class="small muted">No clear writing either way in the last 5–30 minutes.</p> }
+              } @else { <p class="small muted">{{ f.warming || f.error }}</p> }
+              @if (f.walled; as w) { <p class="small" [class.warn-t]="w.walled">{{ w.note }}</p> }
+            }
             @if (a.chainRows; as rows) {
               <table class="tbl chain">
                 <thead><tr><th class="num">CE OI</th><th class="num">CE ΔOI</th><th class="num">CE</th><th class="num">Strike</th><th class="num">PE</th><th class="num">PE ΔOI</th><th class="num">PE OI</th></tr></thead>
@@ -152,6 +216,42 @@ import { OptionAnalysis } from '../models';
         </div>
       </div>
     }
+
+    @if (fwd(); as f) {
+      <div class="card">
+        <h2>Forward test · index options (live shadow trades on real premiums)</h2>
+        <p class="muted small">Every live TRADE records both the ATM and the ITM card; every SELL (walled) records its spreads. Exits follow the card on
+          the index's 1m candles (stop · half at T1 then breakeven · T2 · 15:15), priced from the option's last price in the stored chain snapshots.
+          {{ f.running ? 'Recording during market hours.' : 'Not recording: the chain poller in the backend is off.' }}</p>
+        @if (f.summary.overall.n) {
+          <table class="tbl">
+            <thead><tr><th>Group</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Total R</th><th class="num">₹ per lot</th></tr></thead>
+            <tbody>
+              @for (g of groupRows(f); track g.name) {
+                <tr><td>{{ g.name }}</td><td class="num">{{ g.s.n }}</td><td class="num">{{ g.s.winRate?.toFixed(0) }}</td>
+                  <td class="num" [class.pos]="(g.s.avgR ?? 0) > 0" [class.neg]="(g.s.avgR ?? 0) < 0">{{ g.s.avgR?.toFixed(2) }}</td>
+                  <td class="num">{{ g.s.totalR?.toFixed(1) }}</td><td class="num">{{ fmtNum(g.s.pnlPerLot) }}</td></tr>
+              }
+            </tbody>
+          </table>
+        } @else { <p class="small">No closed shadow trades yet{{ f.summary.open ? ' (' + f.summary.open + ' running)' : '' }}. They appear once the market is open and the read says TRADE or SELL (walled).</p> }
+        @if (f.trades.length) {
+          <table class="tbl chain">
+            <thead><tr><th>Opened</th><th>Trade</th><th class="num">Entry</th><th class="num">Exit</th><th>Why out</th><th class="num">R</th><th class="num">₹/lot</th></tr></thead>
+            <tbody>
+              @for (t of f.trades.slice(0, 30); track t.id) {
+                <tr><td>{{ when(t.opened_t) }}</td><td>{{ t.side === 'buy' ? 'BUY' : '' }} {{ t.symbol }} {{ t.label }} <span class="muted">{{ t.tag }}{{ t.picked ? ' ★' : '' }}</span></td>
+                  <td class="num">{{ fmtNum(t.entry) }}</td><td class="num">{{ t.exit != null ? fmtNum(t.exit) : 'open' }}</td>
+                  <td>{{ t.exit_reason ?? '' }}{{ t.price_source === 'model' ? ' (model price)' : '' }}</td>
+                  <td class="num" [class.pos]="(t.r ?? 0) > 0" [class.neg]="(t.r ?? 0) < 0">{{ t.r != null ? t.r.toFixed(2) : '' }}</td>
+                  <td class="num">{{ t.pnl_lot != null ? fmtNum(t.pnl_lot) : '' }}</td></tr>
+              }
+            </tbody>
+          </table>
+          <p class="muted small">★ = the strike the read suggested. Entry = ask at the signal (spreads: the credit); exits use last traded prices, so real fills may be a little worse.</p>
+        }
+      </div>
+    }
   `,
   styles: `
     .hero.go { border-left: 5px solid var(--good); } .hero.stop { border-left: 5px solid var(--critical); }
@@ -162,11 +262,18 @@ import { OptionAnalysis } from '../models';
     .chk { display: grid; grid-template-columns: 18px 1fr; gap: 6px; margin: 6px 0; }
     .chain td, .chain th { padding: 2px 6px; font-size: 12px; } .chain tr.atm { background: rgba(79, 140, 255, .15); }
     .warn-box { border-left: 4px solid #f59e0b; }
+    .hero.sell { border-left: 5px solid #f59e0b; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+    .opt { border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: 8px; padding: 10px 12px; margin: 6px 0; }
+    .opt.picked { border-color: var(--good); box-shadow: 0 0 0 1px var(--good) inset; }
+    .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: rgba(127,127,127,.15); }
+    .lvl { display: inline-block; margin: 2px 8px 2px 0; color: var(--good); } .lvl.above { color: var(--critical); }
   `,
 })
 export class OptionsPage {
   private api = inject(Api);
   a = signal<OptionAnalysis | null>(null);
+  fwd = signal<OptForward | null>(null);
   err = signal('');
   busy = signal(false);
   indices = signal<string[]>(['NIFTY']);
@@ -187,6 +294,7 @@ export class OptionsPage {
     this.busy.set(true);
     try {
       const a = await this.api.options(this.symbol, this.expiry || undefined);
+      this.api.optionsForward().then((f) => this.fwd.set(f)).catch(() => this.fwd.set(null));
       this.a.set(a);
       this.expiry = a.expiry.date;
       this.err.set('');
@@ -197,6 +305,11 @@ export class OptionsPage {
     }
   }
 
+  groupRows(f: OptForward) {
+    return [{ name: 'All', s: f.summary.overall }, { name: 'Suggested strike only', s: f.summary.picked },
+      ...Object.entries(f.summary.groups).map(([name, s]) => ({ name, s }))].filter((g) => g.s.n);
+  }
+  when(t: number) { return new Date(t).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); }
   dOi(q: { oi: number | null; prevOi: number | null }) { return q.oi != null && q.prevOi != null ? q.oi - q.prevOi : null; }
   big(x: number | null | undefined) {
     if (x == null) return '–';

@@ -24,14 +24,15 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, model_validator
 
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
-from . import adapt, forward, options as opt, paper, patterns, review, scanner, spreads, stability, validate
+from . import auth
+from . import adapt, forward, india, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
@@ -45,7 +46,21 @@ from . import fundamentals as fa
 from .providers import fetch as provider_fetch, parse_screener_xlsx, provider_status
 from .sizing import ACCOUNT_DEFAULTS, RISK_PRESETS, SPEC_DEFAULTS, account_outlook, position_size
 
-app = FastAPI(title="Trade Signal Assistant", version="2.0.0")
+_DOCS = not auth.enabled()   # with login on, don't publish the API description at /docs or /openapi.json
+app = FastAPI(title="Trade Signal Assistant", version="2.0.0",
+              docs_url="/docs" if _DOCS else None, redoc_url="/redoc" if _DOCS else None,
+              openapi_url="/openapi.json" if _DOCS else None)
+
+
+@app.middleware("http")
+async def _require_login(request, call_next):
+    """With login on (TSA_PASSWORD set), every /api call needs a valid session token.
+    Registered before CORS so CORS wraps it and the extension can read the 401."""
+    if auth.needs_auth(request.method, request.url.path) and not auth.is_authed(request):
+        return JSONResponse({"detail": "Sign in required"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1)(:\d+)?|chrome-extension://.*)$",
@@ -53,17 +68,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def _no_index(request, call_next):
+    """Private app: every response tells search engines not to index it or follow its links."""
+    resp = await call_next(request)
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/auth/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/robots.txt", response_class=PlainTextResponse, include_in_schema=False)
+def robots_txt():
+    return "User-agent: *\nDisallow: /\n"
+
+
 @app.on_event("startup")
 def _start_live_feeds():
+    if not auth.enabled():
+        print("login: OFF (no TSA_PASSWORD in backend/.env). Set it before exposing the app beyond this PC.")
+    for p in auth.problems():
+        print("login:", p)
     if os.environ.get("TSA_AUTO_UPDATE", "1") != "0":
         feeds.start(lambda iid: _refresh(iid))
         orderflow.start_sampler(lambda: [(i, db.get_spec(i)) for i in db.list_instruments()])
+        if os.environ.get("TSA_OI_POLL", "1") != "0":
+            oichain.start(_oi_targets, _oi_fetch,
+                          _opt_forward_tick if os.environ.get("TSA_OPT_FORWARD", "1") != "0" else None)
 
 
 @app.on_event("shutdown")
 def _stop_live_feeds():
     feeds.stop()
     orderflow.stop_sampler()
+    oichain.stop()
 
 
 BOOK_MAX_AGE_MS = 120_000
@@ -672,6 +713,50 @@ def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
 # ---------- ingest ----------
 @app.get("/api/health")
 def health():
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- login
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    wantToken: bool = False   # the extension asks for the token itself; the dashboard only gets the cookie
+
+
+def _https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    c = auth.decode(auth.token_from(request.headers, request.cookies)) if auth.enabled() else None
+    return {"enabled": auth.enabled(), "authenticated": (not auth.enabled()) or c is not None,
+            "user": c["sub"] if c else None, "expires": c["exp"] if c else None, "problems": auth.problems()}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request, response: Response):
+    if not auth.enabled():
+        raise HTTPException(400, "Login is not set up: add TSA_PASSWORD to backend/.env and restart.")
+    wait = auth.locked_for()
+    if wait:
+        raise HTTPException(429, f"Too many failed sign-ins. Try again in {wait // 60 + 1} min.",
+                            headers={"Retry-After": str(wait)})
+    if not auth.attempt(body.username, body.password):
+        raise HTTPException(401, "Wrong user name or password.")
+    token, exp = auth.issue()
+    response.set_cookie(auth.COOKIE, token, max_age=int(exp - time.time()), httponly=True, samesite="strict",
+                        secure=_https(request), path="/")
+    out = {"ok": True, "user": auth.user(), "expires": exp}
+    if body.wantToken:
+        out["token"] = token
+    return out
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response):
+    auth.revoke(auth.token_from(request.headers, request.cookies))
+    response.delete_cookie(auth.COOKIE, path="/", httponly=True, samesite="strict", secure=_https(request))
     return {"ok": True}
 
 
@@ -1504,6 +1589,169 @@ def _iv_history(symbol: str, atm_iv: Optional[float]) -> list[float]:
     return list(h.values())
 
 
+def _fetch_chain(sym: str, meta: dict, ex: dict) -> tuple[list[dict], Optional[float], Optional[str], str]:
+    """The option chain for one expiry: the NSE website (no account needed), else Upstox when a token is set.
+    Returns (rows, spot, source timestamp, source)."""
+    errs = []
+    for src in ("nse", "upstox"):
+        if src == "upstox" and not os.environ.get("UPSTOX_ACCESS_TOKEN"):
+            continue
+        try:
+            if src == "nse":
+                rows, spot, ts = opt.parse_nse_chain(
+                    marketdata.nse_option_chain(sym, ex["date"], meta["underlyingType"] == "INDEX"), ex["date"])
+            else:
+                rows, spot = opt.parse_upstox_chain(marketdata.upstox_option_chain(meta["underlyingKey"], ex["date"]))
+                ts = None
+            if rows:
+                return rows, spot, ts, src
+            errs.append(f"{src}: empty option chain")
+        except Exception as e:
+            errs.append(f"{src}: {e}")
+    raise RuntimeError("; ".join(errs) or "no option-chain source available")
+
+
+# The intraday OI poller: which chains to store (TSA_OI_SYMBOLS, default NIFTY and BANKNIFTY, nearest expiry).
+_oi_meta: dict = {}
+
+
+def _oi_targets() -> list[dict]:
+    day = datetime.now(opt.IST).strftime("%Y-%m-%d")
+    out = []
+    for sym in [x.strip().upper() for x in os.environ.get("TSA_OI_SYMBOLS", "NIFTY,BANKNIFTY").split(",") if x.strip()]:
+        m = _oi_meta.get(sym)
+        if not m or m["day"] != day:
+            try:
+                meta = opt.lot_and_expiries(_opt_master(), sym, now_ms())
+            except Exception:
+                continue
+            if not meta.get("ok") or not meta["expiries"]:
+                continue
+            m = _oi_meta[sym] = {"day": day, "meta": meta}
+        ex = next((e for e in m["meta"]["expiries"] if e["t"] > now_ms()), None)
+        if ex:
+            out.append({"symbol": sym, "expiry": ex["date"], "ex": ex, "meta": m["meta"]})
+    return out
+
+
+def _oi_fetch(tg: dict):
+    return _fetch_chain(tg["symbol"], tg["meta"], tg["ex"])
+
+
+def _oi_flow(sym: str, expiry: str) -> dict:
+    exp = datetime.strptime(expiry, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=opt.IST)
+    dte = (exp.timestamp() * 1000 - now_ms()) / opt.DAY_MS
+    return oichain.flow(oichain.session_snaps(sym, expiry, now_ms()), dte)
+
+
+# ---------- live forward test of the index-options read (shadow trades on real premiums)
+def _optfwd_grade(sym: Optional[str] = None) -> int:
+    """Close the open shadow trades whose exit has happened. Returns how many closed."""
+    n, now = 0, now_ms()
+    by_sym: dict[str, list[dict]] = {}
+    for t in db.optfwd_list(symbol=sym, status="open"):
+        by_sym.setdefault(t["symbol"], []).append(t)
+    for s_, trades in by_sym.items():
+        try:
+            candles = load_candles(_opt_underlying(_opt_meta(s_), s_)["id"])
+        except Exception:
+            continue
+        for t in trades:
+            res = optfwd.grade(t, candles, db.oi_snaps(s_, t["expiry"], t["opened_t"] - 60_000), now)
+            if res:
+                db.optfwd_close(t["id"], **res)
+                n += 1
+    return n
+
+
+def _opt_forward_tick(tg: dict, now: int) -> None:
+    """After each poller snapshot: grade the open shadow trades, then record the read's new suggestion (if any)."""
+    _optfwd_grade(tg["symbol"])
+    a = options_analysis(tg["symbol"], tg["expiry"])
+    optfwd.record(a, now_ms())
+
+
+@app.get("/api/options/forward")
+def options_forward(symbol: Optional[str] = None, limit: int = Query(200, ge=1, le=2000)):
+    """Shadow trades of the index-options read graded on real premiums, with win rate / R per index, side and strike."""
+    _optfwd_grade(symbol.upper() if symbol else None)
+    trades = db.optfwd_list(symbol=symbol, limit=limit)
+    return {"summary": optfwd.summary(trades), "trades": trades,
+            "running": bool(oichain.status()["running"]) and os.environ.get("TSA_OPT_FORWARD", "1") != "0"}
+
+
+@app.delete("/api/options/forward")
+def options_forward_clear():
+    return {"deleted": db.optfwd_clear()}
+
+
+@app.get("/api/options/{symbol}/flow")
+def options_flow(symbol: str, expiry: Optional[str] = None):
+    """Intraday option-chain flow (OI change over 5 / 15 / 30 minutes, wall shifts, PCR and straddle trend, walled)."""
+    sym = symbol.strip().upper()
+    if not expiry:
+        meta = _opt_meta(sym)
+        if not meta["expiries"]:
+            raise HTTPException(404, "No upcoming expiries")
+        expiry = meta["expiries"][0]["date"]
+    return {"symbol": sym, "expiry": expiry, "poller": oichain.status(), **_oi_flow(sym, expiry)}
+
+
+# Index bias inputs fetched straight from Upstox (public candles, no token needed), cached for a minute.
+INDEX_PARTNER = {"NIFTY": "BANKNIFTY", "BANKNIFTY": "NIFTY", "FINNIFTY": "BANKNIFTY", "SENSEX": "NIFTY",
+                 "BANKEX": "BANKNIFTY", "MIDCPNIFTY": "NIFTY"}
+_up_cache: dict[str, tuple[float, list]] = {}
+
+
+def _up_candles(key: str, days: int = 3, ttl: float = 55) -> list[dict]:
+    hit = _up_cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    try:
+        c, _ = marketdata.fetch_candles("upstox", key, 60, days)
+    except Exception:
+        c = hit[1] if hit else []
+    _up_cache[key] = (time.time(), c)
+    return c
+
+
+def _near_future(sym: str) -> Optional[str]:
+    futs = [r for r in _opt_master() if r.get("instrument_type") == "FUT"
+            and (r.get("underlying_symbol") or "").upper() == sym and (r.get("expiry") or 0) > now_ms()]
+    return min(futs, key=lambda r: r["expiry"])["instrument_key"] if futs else None
+
+
+def _india_bias(sym: str, meta: dict, candles: list[dict], ex: dict, flow: Optional[dict] = None) -> dict:
+    fut_key = _near_future(sym)
+    partner = INDEX_PARTNER.get(sym)
+    pc = None
+    if partner:
+        try:
+            pm = opt.lot_and_expiries(_opt_master(), partner, now_ms())
+            pc = (partner, _up_candles(pm["underlyingKey"])) if pm.get("ok") else None
+        except Exception:
+            pc = None
+    return india.analyze(sym, candles, now_ms(), fut=_up_candles(fut_key) if fut_key else None,
+                         vix=_up_candles("NSE_INDEX|India VIX", 4), partner=pc,
+                         flow=flow if flow is not None else _oi_flow(sym, ex["date"]))
+
+
+@app.get("/api/options/{symbol}/bias")
+def options_bias(symbol: str):
+    """Intraday bias of an index (NIFTY, BANKNIFTY ...) with the levels and an index-level entry / stop / targets."""
+    sym = symbol.strip().upper()
+    meta = _opt_meta(sym)
+    if meta["underlyingType"] != "INDEX":
+        raise HTTPException(422, f"{sym} is not an index: the intraday index bias is for NIFTY, BANKNIFTY ...")
+    if not meta["expiries"]:
+        raise HTTPException(404, "No upcoming expiries")
+    inst = _opt_underlying(meta, sym)
+    candles = load_candles(inst["id"])
+    if not candles:
+        raise HTTPException(502, "No candles for the index yet")
+    return {"expiry": meta["expiries"][0], **_india_bias(sym, meta, candles, meta["expiries"][0])}
+
+
 @app.get("/api/options/{symbol}")
 def options_analysis(symbol: str, expiry: Optional[str] = None):
     sym = symbol.strip().upper()
@@ -1535,26 +1783,18 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
 
     # Option chain: the NSE website (no account needed), else Upstox when a token is set.
     chain, chain_err, chain_src, chain_ts = None, None, None, None
-    errs = []
-    for src in ("nse", "upstox"):
-        if src == "upstox" and not os.environ.get("UPSTOX_ACCESS_TOKEN"):
-            continue
-        try:
-            if src == "nse":
-                rows, spot, chain_ts = opt.parse_nse_chain(
-                    marketdata.nse_option_chain(sym, ex["date"], meta["underlyingType"] == "INDEX"), ex["date"])
-            else:
-                rows, spot = opt.parse_upstox_chain(marketdata.upstox_option_chain(meta["underlyingKey"], ex["date"]))
-            chain = opt.analyze_chain(rows, spot or spot_chart, ex["t"], now)
-            if chain.get("ok"):
-                chain_src = src
-                break
-            errs.append(f"{src}: {chain.get('error')}")
-            chain = None
-        except Exception as e:
-            errs.append(f"{src}: {e}")
-    if chain is None:
-        chain_err = "; ".join(errs) or "no option-chain source available"
+    try:
+        rows, spot0, chain_ts, chain_src = _fetch_chain(sym, meta, ex)
+        chain = opt.analyze_chain(rows, spot0 or spot_chart, ex["t"], now)
+        if not chain.get("ok"):
+            chain_err, chain = f"{chain_src}: {chain.get('error')}", None
+        elif oichain.market_open(now) and now - oichain._state.get(sym, {}).get("last", 0) > 60_000:
+            # every chain read during the session is also an OI-flow data point (unless the poller just stored one)
+            if oichain.store(sym, ex["date"], now, chain["spot"], chain_src, rows):
+                oichain._state.setdefault(sym, {"fails": 0})["last"] = now
+    except Exception as e:
+        chain_err = str(e)
+    flow = _oi_flow(sym, ex["date"])
     spot = chain["spot"] if chain else spot_chart
     rv = opt.realised_vol(candles, inst["candle_sec"])
     ivr = opt.iv_regime(chain and chain.get("atmIv"), rv, _iv_history(sym, chain and chain.get("atmIv")))
@@ -1566,6 +1806,16 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
     atm_k = chain["atmStrike"] if chain else round(spot / step) * step
     iv_for = (chain and chain.get("atmIv")) or rv or 0.15
     direction = p.get("direction") if p.get("verdict") in ("TAKE", "CONSIDER") else None
+    u = {"entry": p.get("entry"), "stop": p.get("stop"), "target": p.get("target"), "tp1": p.get("tp1")}
+    ib = None
+    if meta["underlyingType"] == "INDEX":
+        # Index options are traded intraday on the index's own read (OI flow, futures VWAP / OI, opening range,
+        # fast structure, CPR, VIX, SMT), not the 4h-based top-down plan used for crypto and forex.
+        ib = _india_bias(sym, meta, candles, ex, flow)
+        ip = ib.get("plan")
+        direction = ip["direction"] if ip and not ib["blocked"] and ib["regime"] != "walled" else None
+        if ip:
+            u = {"entry": ip["entry"], "stop": ip["stop"], "target": ip["tp2"], "tp1": ip["tp1"]}
     kind = "PE" if direction == "SHORT" else "CE"
 
     # Fundamentals for stock options (from Investing mode).
@@ -1581,18 +1831,44 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
                     "note": f"Not analysed yet: open Investing and fetch {sym}.NS for the fundamentals check."}
 
     rec = None
+    menu = None
+    pick_buy = None
     if chain:
         risk_amt = float(acc.get("balance") or 0) * float(acc.get("riskPct") or 0) / 100 or None
         eta = None
         a1 = (p.get("exitRules") or {}).get("atrEntry")
-        if direction and p.get("target") is not None and a1:
+        if ib and direction:
+            # Covering D ATRs of 5m candles takes about 5 * D² minutes; intraday, so never past 15:15.
+            left = max(15, india.EXIT_BY_MIN - (datetime.now(opt.IST).hour * 60 + datetime.now(opt.IST).minute))
+            eta = min(left, max(15, 5 * (abs(u["target"] - u["entry"]) / ib["atr5"]) ** 2))
+        elif direction and p.get("target") is not None and a1:
             # Rough time to target: covering D ATRs of 1m candles takes about D² / 2 minutes, clamped to 15 min-3 days.
             eta = min(3 * 375, max(15, (abs(p["target"] - p["entry"]) / a1) ** 2 / 2))
-        rec = opt.recommend(direction, {"entry": p.get("entry"), "stop": p.get("stop"), "target": p.get("target"),
-                                        "tp1": p.get("tp1"), "etaMin": eta}, chain, ex["t"], now,
+        rec = opt.recommend(direction, {**u, "etaMin": eta}, chain, ex["t"], now,
                             meta["lotSize"], risk_amt, ivr)
         k_theta = rec["legs"][0]["strike"] if rec.get("legs") else atm_k
         iv_theta = rec["legs"][0]["iv"] if rec.get("legs") else iv_for
+        if ib:
+            # Index options: ATM and ITM to buy, hedged spreads to sell. Built from the index plan even when the
+            # time of day blocks a trade (marked as a preview), so the levels can be studied before / after hours.
+            ip = ib.get("plan")
+            pdir = ip["direction"] if ip else None
+            n_ist = datetime.now(opt.IST)
+            exit_ms = int(n_ist.replace(hour=15, minute=15, second=0, microsecond=0).timestamp() * 1000)
+            m_eta = 60.0
+            if ip:
+                left = max(15, india.EXIT_BY_MIN - (n_ist.hour * 60 + n_ist.minute))
+                m_eta = min(left, max(15, 5 * (abs(ip["tp2"] - ip["entry"]) / ib["atr5"]) ** 2))
+            menu = opt.strike_menu(pdir, ip and {k: ip[k] for k in ("entry", "stop", "tp1", "tp2")}, chain, ex["t"], now,
+                                   meta["lotSize"], risk_amt, ivr, flow.get("walled"), ib["atr5"], exit_ms, m_eta)
+            menu["preview"] = bool(ib["blocked"])
+            if ip:
+                for c in menu["buy"]:
+                    c.update(tp1At=ip.get("tp1At"), tp2At=ip.get("tp2At"), stopAt=ip.get("stopAt"), indexStop=ip["stop"],
+                             indexTp1=ip["tp1"], indexTp2=ip["tp2"], indexEntry=ip["entry"])
+            pick_buy = next((c for c in menu["buy"] if menu["pick"] and c["label"] == menu["pick"].get("label")), None)
+            if pick_buy:
+                k_theta, iv_theta = pick_buy["strike"], pick_buy["iv"]
     else:
         k_theta, iv_theta = atm_k, iv_for
     decay = opt.theta_profile(spot, k_theta, kind, iv_theta, ex["t"], now)
@@ -1604,8 +1880,12 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         checks.append({"label": label, "ok": ok, "detail": detail, "hard": hard})
 
     dir_word = {"LONG": "bull", "SHORT": "bear"}.get(direction or "", None)
-    chk("Chart setup (top-down: 4h bias → 15m level → 5m confirm → 1m entry)", direction is not None,
-        f"{p['verdict']}{' ' + p['direction'] if p.get('direction') else ''}: {p.get('headline', '')[:160]}", hard=True)
+    if ib:
+        chk("Index bias (intraday: OI flow, futures VWAP / OI, opening range, structure, CPR, VIX, SMT)",
+            direction is not None, f"{ib['bias']} {ib['score']:+d}: {ib['headline'][:200]}", hard=True)
+    else:
+        chk("Chart setup (top-down: 4h bias → 15m level → 5m confirm → 1m entry)", direction is not None,
+            f"{p['verdict']}{' ' + p['direction'] if p.get('direction') else ''}: {p.get('headline', '')[:160]}", hard=True)
     chk("Chart patterns don't contradict", None if not conf else (pat_bias in (None, dir_word) if dir_word else None),
         "; ".join(f"{x['name']} {x['tf']} ({x['status']})" for x in pats[:5]) or "no clear pattern")
     if chain:
@@ -1613,16 +1893,28 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
             None if chain["sentiment"] == "neutral" or not dir_word else chain["sentiment"] == dir_word,
             f"{chain['sentiment']}: " + ("; ".join(chain["notes"]) or "no strong positioning"))
         wall = chain.get("callWall") if direction == "LONG" else chain.get("putWall") if direction == "SHORT" else None
-        if wall and p.get("target") is not None:
+        if wall and u.get("target") is not None:
             d = 1 if direction == "LONG" else -1
-            room = (wall - spot) * d > 0 and (p["target"] - wall) * d > 0
+            room = (wall - spot) * d > 0 and (u["target"] - wall) * d > 0
             chk("No OI wall between price and the target", not room,
-                f"{'call' if d > 0 else 'put'} wall {wall:g} {'blocks' if room else 'is beyond'} the target {p['target']:.6g}")
-        chk("IV suits the trade", ivr["state"] != "expensive" or (rec or {}).get("structure") == "debit spread",
+                f"{'call' if d > 0 else 'put'} wall {wall:g} {'blocks' if room else 'is beyond'} the target {u['target']:.6g}")
+        chk("IV suits the trade", None if direction is None else
+            ivr["state"] != "expensive" or (rec or {}).get("structure") == "debit spread",
             f"ATM IV {100 * (ivr['atmIv'] or 0):.1f}%" + (f", {ivr['ivToRv']:.2f}× realised" if ivr["ivToRv"] else "")
             + (f", IV rank {ivr['ivRank']:.0f}" if ivr["ivRank"] is not None else "") + f": {ivr['state']}")
-        if rec and rec.get("rr") is not None:
+        if pick_buy and direction:
+            chk("Option reward/risk after theta ≥ 1.5", pick_buy["rr2"] >= 1.5,
+                f"{pick_buy['label']}: {pick_buy['rr1']:.2f}R to T1, {pick_buy['rr2']:.2f}R to T2 on premium", hard=True)
+        elif rec and rec.get("rr") is not None and not ib:
             chk("Option reward/risk after theta ≥ 1.5", rec["rr"] >= 1.5, f"{rec['rr']:.2f}:1 on premium", hard=True)
+    if flow.get("ok") and not flow.get("warming"):
+        if ib is None:  # stock options; for indices the OI flow is already part of the index bias
+            chk("Intraday OI flow agrees (last 5-30 min)",
+                None if flow["bias"] == "neutral" or not dir_word else flow["bias"] == dir_word,
+                f"{flow['bias']}: " + ("; ".join(flow["reasons"][:4]) or "no clear writing either way"))
+        wl = flow["walled"]
+        if wl.get("walled"):
+            chk("Price not walled between OI walls", False if direction else None, wl["note"])
     chk("Enough time to expiry", dte >= 1 or (direction is not None and dte > 0.1),
         f"{dte:.1f} days to {ex['date']}{' (weekly)' if ex['weekly'] else ''}")
     if fund is not None:
@@ -1643,14 +1935,30 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         verdict = "NO TRADE"
         head = (rec or {}).get("why", [""])[0] if direction is None else \
             "The chart setup is there, but the option doesn't pay enough after theta."
+        if direction is None and (flow.get("walled") or {}).get("walled"):
+            head = flow["walled"]["note"]
+        elif direction is None and ib:
+            head = ib["headline"]
     elif conflicts >= 2:
         verdict = "WAIT"
         head = f"{direction} on the chart, but {conflicts} option-side checks disagree. Wait for them to line up."
+    elif pick_buy:
+        verdict = "TRADE"
+        b = pick_buy
+        alt = next((c for c in menu["buy"] if c is not b), None)
+        head = (f"BUY {sym} {b['label']} ({b['tag']}, {ex['date']}) at ₹{b['entryZone'][0]:.1f}–{b['entryZone'][1]:.1f} · "
+                f"SL ₹{b['stop']:.1f} · T1 ₹{b['tp1']:.1f} · T2 ₹{b['tp2']:.1f} · {b['lots'] or 0} lot(s) of {meta['lotSize']}"
+                + (f". Or {alt['tag']} {alt['label']} at ₹{alt['entry']:.1f}" if alt else ""))
     else:
         verdict = "TRADE"
         lg = rec["legs"]
         head = (f"{rec['structure'].upper()}: " + " / ".join(f"{x['action']} {sym} {x['strike']:g} {x['kind']}" for x in lg)
                 + f" ({ex['date']}) · {rec['lots'] or 0} lot(s) of {meta['lotSize']}")
+    if ib and menu and menu["sell"] and (flow.get("walled") or {}).get("walled") and not ib["blocked"]:
+        verdict = "SELL (walled)"
+        head = (f"WALLED {flow['walled']['support']:g}–{flow['walled']['resistance']:g}: "
+                + " and ".join(f"{x['label']} (₹{x['creditPerLot']:,.0f}/lot credit)" for x in menu["sell"])
+                + ". Buying CE/PE inside the walls mostly pays theta.")
     if chain:
         db.kv_set(f"ivlast:{sym}", {"t": now, "iv": chain.get("atmIv")})
     return {
@@ -1665,7 +1973,7 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
                                      "ivSource": "live" if chain else "realised volatility (no live chain)"},
         "expiryNotes": opt.expiry_notes(dte, now, ex["t"]), "checks": checks, "fundamentals": fund,
         "volumeNote": vol_note, "tokenSet": bool(os.environ.get("UPSTOX_ACCESS_TOKEN")),
-        "chainSource": chain_src, "chainTime": chain_ts,
+        "chainSource": chain_src, "chainTime": chain_ts, "flow": flow, "indexBias": ib, "menu": menu,
     }
 
 

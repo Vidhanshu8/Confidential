@@ -1,6 +1,7 @@
 import { Routes } from '@angular/router';
+import { authGuard } from './auth/auth';
 
-export const routes: Routes = [
+const pages: Routes = [
   { path: '', loadComponent: () => import('./pages/overview').then((m) => m.Overview), title: 'Instruments · Trade Signals' },
   { path: 'instrument/:id', loadComponent: () => import('./pages/instrument-page').then((m) => m.InstrumentPage), title: 'Instrument · Trade Signals' },
   { path: 'account', loadComponent: () => import('./pages/account-page').then((m) => m.AccountPage), title: 'Account & Risk · Trade Signals' },
@@ -16,5 +17,11 @@ export const routes: Routes = [
   { path: 'settings', loadComponent: () => import('./pages/settings-page').then((m) => m.SettingsPage), title: 'Settings · Trade Signals' },
   { path: 'invest', loadComponent: () => import('./pages/invest-list').then((m) => m.InvestList), title: 'Investing · Trade Signals' },
   { path: 'invest/:symbol', loadComponent: () => import('./pages/invest-stock').then((m) => m.InvestStock), title: 'Stock analysis · Trade Signals' },
+];
+
+/** Every page needs a session when login is on; /login itself does not. */
+export const routes: Routes = [
+  { path: 'login', loadComponent: () => import('./pages/login-page').then((m) => m.LoginPage), title: 'Sign in · Trade Signals' },
+  ...pages.map((r) => ({ ...r, canActivate: [authGuard] })),
   { path: '**', redirectTo: '' },
 ];

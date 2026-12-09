@@ -308,7 +308,8 @@ def _upstox(symbol: str, sec: int, days: int) -> tuple[list[dict], dict]:
             if r.status_code < 400:
                 rows += r.json().get("data", {}).get("candles", [])
     out = [{"t": int(datetime.fromisoformat(c[0]).timestamp() * 1000), "o": float(c[1]), "h": float(c[2]),
-            "l": float(c[3]), "c": float(c[4]), "v": float(c[5]) if len(c) > 5 and c[5] is not None else None}
+            "l": float(c[3]), "c": float(c[4]), "v": float(c[5]) if len(c) > 5 and c[5] is not None else None,
+            **({"oi": float(c[6])} if len(c) > 6 and c[6] else {})}   # futures / options carry open interest
            for c in rows]
     seg = inst.get("segment", "")
     ac = "index" if "INDEX" in seg else "futures" if seg.endswith("_FO") else "stock" if seg.endswith("_EQ") else "other"

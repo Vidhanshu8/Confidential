@@ -38,6 +38,15 @@
   let scoreRule = { take: 70, consider: 55 }; // verdict thresholds (from the backend)
   let whyOpen = true; // "Why this call" section expanded
   let approach = { k: null, s: null, msg: '', t: 0 }; // "price approaching the plan's level" alert state
+  // India mode: on a NIFTY / BANKNIFTY ... chart the panel shows the intraday index-options read from the backend
+  // (index bias, ATM / ITM strikes to buy, hedged spreads to sell, walled) instead of the crypto / forex plan.
+  const INDIA_MS = 30000;
+  let indiaSym = null;       // detected (or chosen) index
+  let lastOpt = null;        // /api/options/{sym} reply
+  let optErr = '';
+  let optAt = 0;
+  let optBusy = false;
+  let optKey;                // last alerted verdict (undefined = first read: no alert), so each new call notifies once
   const APPROACH_ATR = 0.5; // within half a levels-TF ATR of the zone = "approaching"
   const REARM_ATR = 1.0;    // must move this far away again before the same zone can re-alert
   const PAPER_MS = 4000;
@@ -81,7 +90,7 @@
           if (r.body.scoreRule) scoreRule = r.body.scoreRule;
           if (r.body.marks !== undefined) {
             lastMarks = r.body.marks;
-            if (overlay) overlay.setMarks(lastMarks, lastPrice);
+            if (overlay && !indiaSym) overlay.setMarks(lastMarks, lastPrice);
           }
           lastRejected = r.body.rejected || 0;
           planAlert(prevPlan, lastPlan);
@@ -470,7 +479,7 @@
   }
 
   async function setSite(cfg) {
-    site = { ...cfg, overlay: site && site.overlay };
+    site = { ...cfg, overlay: site && site.overlay, india: site && site.india };
     notice = '';
     await set('local', { [SITE_KEY]: site });
     await loadData();
@@ -573,6 +582,7 @@
         .bar.sltp{background:linear-gradient(90deg,#7f1d1d,#374151 33%,#14532d)}.bar.sltp i{background:#e5e7eb;width:3px}
         .btns .danger{background:#b91c1c}.btns .danger:hover{background:#991b1b}
         .pat{font-size:11px;margin:4px 0}
+        .paper.picked{border-color:#22c55e;box-shadow:0 0 0 1px #22c55e inset}
         details.quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
         details.quick summary{cursor:pointer;font-size:12px}
       </style>
@@ -601,6 +611,10 @@
       if (act === 'reset') resetData();
       if (act === 'exit') exitPaper(Number(a.dataset.id));
       if (act === 'forget') forgetSite();
+      if (act === 'imode' && site) {
+        site.india = a.dataset.m;
+        set('local', { [SITE_KEY]: site }).then(() => tickIndia(true));
+      }
       if (act === 'chart' && ensureOverlay()) overlay.calibrated() ? overlay.toggle(!overlay.on()).then(render) : overlay.calibrate(true);
       if (act === 'realign' && ensureOverlay()) overlay.realign();
       if (act === 'recal' && ensureOverlay()) overlay.calibrate(true);
@@ -764,7 +778,7 @@
       cssPath,
       onChange: render,
     });
-    overlay.setMarks(lastMarks, lastPrice);
+    overlay.setMarks(currentMarks(), lastPrice);
     return overlay;
   }
   function overlayBtns() {
@@ -800,6 +814,7 @@
     } catch {}
   }
   function checkApproach() {
+    if (indiaSym) return;
     const p = lastPlan, z = p && p.poi;
     if (!z || lastPrice == null || !z.atr) return;
     const k = `${z.kind}|${z.lo}|${z.hi}`;
@@ -831,6 +846,140 @@
   function approachHtml() {
     if (!approach.msg) return '';
     return `<div class="warn approach">${approach.s === 'in' ? '◎' : '⟶'} ${esc(approach.msg)}</div>`;
+  }
+
+  // ---------- India mode (index options) ----------
+  const INDIA_RX = [
+    ['BANKNIFTY', /\bBANK\s?NIFTY\b|\bNIFTY\s?BANK\b|CNXBANK/],
+    ['FINNIFTY', /\bFIN\s?NIFTY\b|\bNIFTY\s?FIN/],
+    ['MIDCPNIFTY', /\bMIDCP\s?NIFTY\b|\bNIFTY\s?MID\s?SELECT\b/],
+    ['BANKEX', /\bBANKEX\b/],
+    ['SENSEX', /\bSENSEX\b/],
+    ['NIFTY', /\bNIFTY(\s?50)?\b|\^NSEI\b|CNXNIFTY/],
+  ];
+  function detectGuess() { return 'NIFTY'; }
+  function detectIndia() {
+    const mode = (site && site.india) || 'auto';
+    if (mode === 'off' || !site) return null;
+    if (mode !== 'auto') return mode;
+    let url = location.href;
+    try { url = decodeURIComponent(url); } catch {}
+    const text = [site.label, document.title, url].join(' ').toUpperCase().replace(/[_:%]/g, ' ');
+    for (const [sym, rx] of INDIA_RX) if (rx.test(text)) return sym;
+    return null;
+  }
+  async function tickIndia(force) {
+    const sym = detectIndia();
+    if (sym !== indiaSym) {
+      indiaSym = sym;
+      lastOpt = null;
+      optErr = '';
+      optAt = 0;
+      optKey = undefined;
+      if (overlay) overlay.setMarks(currentMarks(), lastPrice);
+      render();
+    }
+    if (!sym || optBusy || backend.ok === false && !force || (!force && Date.now() - optAt < INDIA_MS) || document.hidden) return;
+    optBusy = true;
+    try {
+      const r = await api('GET', `/api/options/${encodeURIComponent(sym)}`);
+      if (sym !== indiaSym) return;
+      if (r && r.ok && r.body) {
+        lastOpt = r.body;
+        optErr = '';
+        indiaAlert(r.body);
+      } else optErr = (r && r.body && r.body.detail) || (r && r.error) || 'backend unavailable';
+    } catch (e) {
+      optErr = String(e);
+    } finally {
+      optBusy = false;
+      optAt = Date.now();
+      if (overlay) overlay.setMarks(currentMarks(), lastPrice);
+      render();
+    }
+  }
+  function indiaAlert(a) {
+    const m = a.menu || {};
+    const key = a.verdict === 'TRADE' ? `T|${(m.pick || {}).label}` : a.verdict === 'SELL (walled)' ? `S|${a.flow && a.flow.walled && a.flow.walled.support}|${a.flow && a.flow.walled && a.flow.walled.resistance}` : null;
+    if (key && optKey !== undefined && key !== optKey && settings.notify) {
+      chime(true);
+      chrome.runtime.sendMessage({ type: 'notify', action: a.verdict === 'TRADE' ? `${a.symbol}: BUY ${(m.pick || {}).label || ''}` : `${a.symbol}: walled, sell side`,
+        site: site ? site.label || HOST : HOST, price: fmt(a.spot), reason: a.headline }).catch(() => {});
+    }
+    optKey = key;
+  }
+  // The page may show the index or its futures (TradingView NIFTY1!): futures trade at a premium (the basis), so the
+  // index levels are shifted onto the page's scale when the page price is closer to the futures.
+  function indiaShift() {
+    const b = lastOpt && lastOpt.indexBias;
+    if (!b || lastPrice == null || !b.day || !b.day.basis) return 0;
+    return Math.abs(lastPrice - (b.spot + b.day.basis)) < Math.abs(lastPrice - b.spot) ? b.day.basis : 0;
+  }
+  function currentMarks() {
+    if (!indiaSym) return lastMarks;
+    const a = lastOpt, b = a && a.indexBias;
+    if (!b) return { zones: [], lines: [] };
+    const sh = indiaShift();
+    const want = { 'PDH': 'key', 'PDL': 'key', 'PDC': 'key', 'CPR top': 'key', 'CPR bottom': 'key', 'OR high': 'key', 'OR low': 'key',
+      'Futures VWAP': 'vwap', 'Call wall': 'cwall', 'Put wall': 'pwall' };
+    const lines = (b.levels || []).filter((l) => want[l.name]).map((l) => ({ kind: want[l.name], price: l.price + sh, label: l.name }));
+    const pk = a.menu && a.menu.pick && a.menu.buy && a.menu.buy.find((c) => c.label === a.menu.pick.label);
+    const p = b.plan;
+    const trade = p && pk ? { direction: p.direction, entry: p.entry + sh, stop: p.stop + sh, tp1: p.tp1 + sh, tp2: p.tp2 + sh,
+      verdict: a.verdict === 'TRADE' ? `BUY ${pk.label}` : 'preview' } : {};
+    return { zones: [], lines, trade };
+  }
+  function indiaHtml() {
+    const modes = ['auto', 'NIFTY', 'BANKNIFTY', 'off'];
+    const cur = (site && site.india) || 'auto';
+    const chips = `<div class="chips">${modes.map((m) => `<button class="chip${m === cur ? ' on' : ''}" data-a="imode" data-m="${m}">${m === 'auto' ? 'Auto-detect' : m === 'off' ? 'Off' : m}</button>`).join('')}</div>`;
+    const a = lastOpt;
+    if (!a) return `<div class="sub" style="margin-top:4px">India options · ${esc(indiaSym)}</div>${chips}
+      <div class="${optErr ? 'warn' : 'sub'}">${optErr ? esc(optErr) : 'Loading the index read and option chain…'}</div>`;
+    const b = a.indexBias || {}, m = a.menu || { buy: [], sell: [], notes: [] }, f = a.flow || {};
+    const pick = m.pick || {};
+    const long = b.plan && b.plan.direction === 'LONG';
+    const col = a.verdict === 'TRADE' ? (long ? '#0f9d58' : '#b31412') : a.verdict === 'SELL (walled)' ? '#b45309' : a.verdict === 'WAIT' ? '#b45309' : '#4b5563';
+    const sh = indiaShift();
+    const idx = (x) => (x == null ? '–' : fmt(x + sh));
+    const card = (c) => `<div class="paper${pick.label === c.label ? ' picked' : ''}">
+        <div><b>BUY ${esc(a.symbol)} ${esc(c.label)}</b> <span class="sub">${c.tag}${pick.label === c.label ? ' · suggested' : ''} · Δ ${c.delta.toFixed(2)}</span></div>
+        <div class="lv"><div>Buy at<br><b>₹${fmt(c.entryZone[0])}–${fmt(c.entryZone[1])}</b></div><div>Stop<br><b class="neg">₹${fmt(c.stop)}</b></div>
+          <div>T1 / T2<br><b class="pos">₹${fmt(c.tp1)} / ${fmt(c.tp2)}</b></div></div>
+        <div class="sub">when ${esc(a.symbol)} is at ${idx(c.indexEntry)} · SL if back ${long ? 'below' : 'above'} ${idx(c.indexStop)} (${esc(c.stopAt || '')}) ·
+          T1 ${esc(c.tp1At || '')} · ${c.rr1.toFixed(2)}R / ${c.rr2.toFixed(2)}R · ${c.lots ?? '–'} lot(s) · ₹${fmt(c.riskPerLot)} risk/lot · θ ₹${fmt(-c.thetaPerHourLot)}/lot/hr</div>
+        ${c.liquid ? '' : `<div class="sub warn-t">▲ ${esc(c.illiquid)}</div>`}</div>`;
+    const spread = (x) => `<div class="paper"><div><b>${esc(x.label)}</b> <span class="sub">${esc(x.name)}</span></div>
+        <div class="sub">credit ₹${fmt(x.creditPerLot)}/lot · max loss ₹${fmt(x.maxLossPerLot)}/lot · exit if ${esc(a.symbol)} closes 5m beyond ${idx(x.stopIndex)} ·
+          decay by 15:15 ≈ ₹${fmt(x.decayByExitPerLot)}/lot · ${x.lots ?? '–'} lot(s)</div>
+        ${x.warning ? `<div class="sub warn-t">▲ ${esc(x.warning)}</div>` : ''}</div>`;
+    const votes = (b.checks || []).map((c) => `<div class="why-r"><b class="${c.vote === 1 ? 'pos' : c.vote === -1 ? 'neg' : ''}">${c.vote === 1 ? '▲' : c.vote === -1 ? '▼' : c.vote === 0 ? '•' : '–'}</b>
+        <span>${esc(c.label)}: ${esc(c.detail)}</span><i>w${c.weight}</i></div>`).join('');
+    const optChecks = (a.checks || []).map((c) => `<div class="why-r"><b class="${c.ok === true ? 'pos' : c.ok === false ? 'neg' : ''}">${c.ok === true ? '✓' : c.ok === false ? '✗' : '–'}</b>
+        <span>${esc(c.label)}${c.hard ? ' (must pass)' : ''}: ${esc(c.detail)}</span></div>`).join('');
+    const pro = (b.checks || []).filter((c) => c.vote && Math.sign(c.vote) === Math.sign(b.score || 0)).length;
+    const con = (b.checks || []).filter((c) => c.vote && Math.sign(c.vote) !== Math.sign(b.score || 0)).length;
+    const keyLv = (b.levels || []).filter((l) => ['PDH', 'PDL', 'CPR top', 'CPR bottom', 'OR high', 'OR low', 'Futures VWAP', 'Call wall', 'Put wall'].includes(l.name))
+      .map((l) => `<span class="${l.price > b.spot ? 'neg' : 'pos'}">${esc(l.name)} ${idx(l.price)}</span>`).join(' · ');
+    const pageNote = lastPrice != null && b.spot && Math.abs(lastPrice - b.spot) / b.spot > 0.004 && !sh
+      ? `<div class="sub warn-t">The page shows ${fmt(lastPrice)} but ${esc(a.symbol)} is at ${fmt(b.spot)}: is this chart ${esc(a.symbol)}? Pick another index above if not.</div>` : '';
+    return `<div class="sub" style="margin-top:4px">India options · ${esc(a.symbol)} · ${esc(a.expiry.date)} (${a.expiry.dte.toFixed(1)}d${a.expiry.weekly ? ', weekly' : ', monthly'}) · lot ${a.lotSize}${sh ? ` · page = futures (+${fmt(sh)})` : ''}</div>
+      ${chips}
+      <div class="sig" style="background:${col};font-size:16px">${esc(a.verdict)}${m.preview ? ' · preview' : ''}</div>
+      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(a.headline)}</div>
+      ${(b.gates || []).filter((g) => !(a.headline || '').includes(g)).map((g) => `<div class="sub warn-t">▲ ${esc(g)}</div>`).join('')}
+      <div class="sub">Index bias <b class="${b.bias === 'BULLISH' ? 'pos' : b.bias === 'BEARISH' ? 'neg' : ''}">${esc(b.bias || '–')} ${b.score > 0 ? '+' : ''}${b.score ?? ''}</b> ·
+        OI flow ${esc(f.ok && !f.warming ? f.bias : 'warming up')}${f.walled && f.walled.walled ? ` · <b class="warn-t">WALLED ${fmt(f.walled.support + sh)}–${fmt(f.walled.resistance + sh)}</b>` : ''}</div>
+      ${pageNote}
+      ${m.buy.length ? m.buy.map(card).join('') : ''}
+      ${m.sell.length ? `<div class="sub" style="margin-top:4px">Selling (hedged, defined risk)</div>${m.sell.map(spread).join('')}` : ''}
+      ${(m.notes || []).map((n) => `<div class="sub">${esc(n)}</div>`).join('')}
+      <details class="why"${whyOpen ? ' open' : ''}><summary data-a="why">Why ${esc(b.bias || '')}: ${pro} for · ${con} against · ${b.coverage ?? 0}% of checks have data</summary>
+        ${votes}<div class="sub" style="margin-top:4px">Option checklist</div>${optChecks}
+        <div class="sub">Score = weighted votes (▲ +1, ▼ −1) over the checks with data; ±${(b.rule && b.rule.biasAt) || 30} calls a direction.
+          No new trades after ${(b.rule && b.rule.noNewAfter) || '14:45'}, exit by ${(b.rule && b.rule.exitBy) || '15:15'}.</div></details>
+      <div class="sub" style="word-break:normal">Levels: ${keyLv}</div>
+      <div class="sub">Updated ${new Date(optAt || Date.now()).toLocaleTimeString()} · refreshes every 30 s${optErr ? ` · <span class="neg">${esc(optErr)}</span>` : ''}</div>`;
   }
 
   function renderLive() {
@@ -877,7 +1026,8 @@
       <div class="paperbox">${paperHtml()}</div>
       ${statusMsg ? `<div class="warn">${esc(statusMsg)}</div>` : ''}
       ${notice ? `<div class="warn">${esc(notice)}</div>` : ''}
-      ${planHtml()}
+      ${indiaSym ? indiaHtml() + `<details class="quick"><summary>Generic chart plan (crypto / forex engine)</summary>${planHtml()}</details>` : planHtml()}
+      ${indiaSym ? '' : `<div class="chips"><button class="chip" data-a="imode" data-m="${detectGuess()}">India options mode</button></div>`}
       <details class="quick"><summary>Indicator snapshot: <b style="color:${color}">${r.action === 'WAIT' ? 'collecting' : esc(r.action)}</b>
         <span class="sub">(${candleLbl}, changes every candle; not a trade signal)</span></summary>
       <div class="sc">score ${r.score > 0 ? '+' : ''}${r.score} · ${candleLbl} candles · ${r.have} collected</div>
@@ -956,5 +1106,7 @@
       startWatching();
       if (site.overlay && site.overlay.cal) ensureOverlay();
     }
+    tickIndia(true);
+    setInterval(() => tickIndia(false), 5000);   // re-detects the index (the page title changes with the symbol)
   })();
 })();

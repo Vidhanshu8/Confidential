@@ -19,11 +19,12 @@
     eql: ['#f5a623', 'dashed', 1], eq: ['#9aa4b2', 'dashed', 1], key: ['#7f8ea3', 'dashed', 1],
     entry: ['#4f8cff', 'solid', 2], limit: ['#4f8cff', 'dashed', 1], stop: ['#e53935', 'solid', 2],
     tp: ['#26a65b', 'solid', 2], live: ['#ffffff', 'solid', 1],
+    cwall: ['#e53935', 'dashed', 2], pwall: ['#26a65b', 'dashed', 2], vwap: ['#a78bfa', 'solid', 1],
   };
   // Layers you can switch off in the panel. Zones map by kind; lines by kind.
-  const LAYERS = ['OB', 'FVG', 'Breaker', 'IFVG', 'BPR', 'Unicorn', 'Gaps', 'Liquidity', 'Levels', 'Trade'];
+  const LAYERS = ['OB', 'FVG', 'Breaker', 'IFVG', 'BPR', 'Unicorn', 'Gaps', 'Liquidity', 'Levels', 'OI walls', 'Trade'];
   const zoneLayer = (k) => (k === 'NDOG' || k === 'NWOG' ? 'Gaps' : k);
-  const lineLayer = (k) => (['bsl', 'ssl', 'eqh', 'eql', 'eq'].includes(k) ? 'Liquidity' : 'Levels');
+  const lineLayer = (k) => (['bsl', 'ssl', 'eqh', 'eql', 'eq'].includes(k) ? 'Liquidity' : k === 'cwall' || k === 'pwall' ? 'OI walls' : 'Levels');
   const WHAT = {
     OB: 'Order block: the last opposite candle before the move that broke structure. Resting institutional orders; price often reacts on the first return.',
     FVG: 'Fair value gap: a 3-candle imbalance price moved through too fast. Price tends to come back into it; the 50% line (CE) is the key level.',

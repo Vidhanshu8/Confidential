@@ -17,6 +17,13 @@ async function backendUrl() {
   return ((settings && settings.backendUrl) || DEFAULT_BACKEND).replace(/\/+$/, '');
 }
 
+// Login token from the popup, kept per backend URL in chrome.storage.local (never synced) and only sent to that URL.
+async function jsonHeaders(url) {
+  const { authTokens } = await chrome.storage.local.get('authTokens');
+  const t = authTokens && authTokens[url];
+  return t ? { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } : { 'Content-Type': 'application/json' };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab && sender.tab.id;
 
@@ -44,9 +51,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     const prev = syncChains.get(k) || Promise.resolve();
     const run = prev.then(async () => {
       try {
-        const res = await fetch(`${await backendUrl()}/api/ingest`, {
+        const url = await backendUrl();
+        const res = await fetch(`${url}/api/ingest`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await jsonHeaders(url),
           body: JSON.stringify(msg.payload),
         });
         let body = null;
@@ -66,9 +74,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.type === 'orderbook') {
     (async () => {
       try {
-        const res = await fetch(`${await backendUrl()}/api/orderbook`, {
+        const url = await backendUrl();
+        const res = await fetch(`${url}/api/orderbook`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await jsonHeaders(url),
           body: JSON.stringify(msg.payload),
         });
         reply({ ok: res.ok });
@@ -82,7 +91,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.type === 'live') {
     // fire-and-forget: the forming candle for the dashboard's live chart
     backendUrl()
-      .then((url) => fetch(`${url}/api/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(msg.payload) }))
+      .then(async (url) => fetch(`${url}/api/live`, { method: 'POST', headers: await jsonHeaders(url), body: JSON.stringify(msg.payload) }))
       .catch(() => {});
     return false;
   }
@@ -91,9 +100,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.type === 'api') {
     (async () => {
       try {
-        const res = await fetch(`${await backendUrl()}${msg.path}`, {
+        const url = await backendUrl();
+        const res = await fetch(`${url}${msg.path}`, {
           method: msg.method || 'GET',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await jsonHeaders(url),
           body: msg.body !== undefined && msg.method && msg.method !== 'GET' ? JSON.stringify(msg.body) : undefined,
         });
         let body = null;

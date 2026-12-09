@@ -32,22 +32,80 @@ async function backend() {
   return ((settings && settings.backendUrl) || DEFAULTS.backendUrl).replace(/\/+$/, '');
 }
 
+// Login token per backend URL, in chrome.storage.local (not synced to your Google account).
+async function tokenFor(url) {
+  const { authTokens } = await chrome.storage.local.get('authTokens');
+  return (authTokens && authTokens[url]) || null;
+}
+async function setToken(url, token) {
+  const { authTokens } = await chrome.storage.local.get('authTokens');
+  const all = { ...(authTokens || {}) };
+  if (token) all[url] = token; else delete all[url];
+  await chrome.storage.local.set({ authTokens: all });
+}
+
 async function api(method, path, body) {
-  const res = await fetch((await backend()) + path, {
-    method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
-  });
+  const url = await backend();
+  const token = await tokenFor(url);
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(url + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   let j = null;
   try { j = await res.json(); } catch {}
-  if (!res.ok) throw new Error((j && (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail))) || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error((j && (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail))) || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return j;
+}
+
+// ---------------------------------------------------------------- sign in
+async function signIn() {
+  $('lErr').textContent = '';
+  $('lGo').disabled = true;
+  try {
+    const r = await api('POST', '/api/auth/login', { username: $('lUser').value.trim(), password: $('lPw').value, wantToken: true });
+    await setToken(await backend(), r.token);
+    $('lPw').value = '';
+    $('loginCard').hidden = true;
+    await loadAccount();
+    await loadTrades();
+  } catch (e) {
+    $('lErr').textContent = e.status === 401 ? 'Wrong user name or password.' : e.message || 'Sign-in failed.';
+    $('lPw').value = '';
+  } finally {
+    $('lGo').disabled = false;
+  }
+}
+$('lGo').onclick = signIn;
+$('lPw').onkeydown = (e) => { if (e.key === 'Enter') signIn(); };
+
+async function signOut() {
+  try { await api('POST', '/api/auth/logout'); } catch {}
+  await setToken(await backend(), null);
+  await loadAccount();
 }
 
 // ---------------------------------------------------------------- account
 async function loadAccount() {
   try {
     acct = await api('GET', '/api/account');
+    $('loginCard').hidden = true;
     $('conn').innerHTML = '<span class="ok">● backend</span>';
-  } catch {
+    if (await tokenFor(await backend())) {
+      $('conn').insertAdjacentHTML('beforeend', ' · <a href="#" id="signOut">Sign out</a>');
+      $('signOut').onclick = (e) => { e.preventDefault(); signOut(); };
+    }
+  } catch (e) {
+    if (e.status === 401) {
+      await setToken(await backend(), null);   // expired or revoked
+      $('conn').innerHTML = '<span class="warn">● sign in</span>';
+      $('loginCard').hidden = false;
+      $('acctView').innerHTML = '<span class="warn">Sign in to use the backend.</span>';
+      $('lUser').focus();
+      return;
+    }
     $('conn').innerHTML = '<span class="bad">● backend offline</span>';
     $('acctView').innerHTML = '<span class="bad">Start the backend to size trades and run the terminal.</span>';
     return;

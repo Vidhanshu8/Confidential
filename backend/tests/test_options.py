@@ -134,6 +134,10 @@ def test_options_endpoint_with_a_chain(monkeypatch):
     monkeypatch.setattr(main, "_opt_underlying", lambda m, s: main.db.get_instrument(iid))
     monkeypatch.setattr(main, "make_plan", lambda inst, cs: dict(take))
     monkeypatch.setattr(main, "stable_view", lambda inst, cs, p, commit: p)
+    # Index options take direction and levels from the intraday index bias, not the top-down plan.
+    monkeypatch.setattr(main, "_india_bias", lambda *a, **k: {
+        "bias": "BULLISH", "score": 60, "headline": "NIFTY BULLISH", "blocked": False, "regime": "trend", "atr5": 12.0,
+        "plan": {"direction": "LONG", "entry": 25000.0, "stop": 24900.0, "tp1": 25150.0, "tp2": 25300.0}})
     nse_date = opt.datetime.strptime("2099-01-01", "%Y-%m-%d").strftime("%d-%m-%Y")
 
     def side(q):
@@ -146,7 +150,58 @@ def test_options_endpoint_with_a_chain(monkeypatch):
     main.db.kv_set("account", {**main.get_account(), "balance": 500_000, "riskPct": 1.0})
     j = TestClient(main.app).get("/api/options/NIFTY").json()
     assert j["chain"]["callWall"] == 25500 and j["recommendation"]["legs"][0]["kind"] == "CE"
+    assert {c["tag"] for c in j["menu"]["buy"]} == {"ATM", "ITM"} and all(c["kind"] == "CE" for c in j["menu"]["buy"])
     assert j["verdict"] in ("TRADE", "WAIT", "NO TRADE") and j["checks"][0]["ok"] is True
     assert any("OI wall" in c["label"] and c["ok"] for c in j["checks"])   # the 25500 call wall is beyond the 25300 target
     assert j["decay"] and j["decayFor"]["ivSource"] == "live" and j["chainSource"] == "nse"
     main.db.kv_set("ivhist:NIFTY", {})
+
+
+# ---------------------------------------------------------------- intraday strike menu
+def _menu_chain(spot=25000.0):
+    exp = NOW + 4 * DAY
+    rows, _ = _chain(spot=spot, exp=exp)
+    for r in rows:   # quotes: a tight bid / ask around the model price
+        for k in ("ce", "pe"):
+            r[k]["bid"], r[k]["ask"] = r[k]["ltp"] - 0.5, r[k]["ltp"] + 0.5
+    return opt.analyze_chain(rows, spot, exp, NOW), exp
+
+
+def test_menu_buys_atm_and_itm_priced_from_the_index_plan():
+    ch, exp = _menu_chain()
+    u = {"entry": 25000.0, "stop": 24960.0, "tp1": 25060.0, "tp2": 25120.0}
+    m = opt.strike_menu("LONG", u, ch, exp, NOW, 65, 10_000, {"state": "normal"}, None, 20.0, NOW + 3 * 3_600_000, 60)
+    tags = {c["tag"]: c for c in m["buy"]}
+    assert set(tags) == {"ATM", "ITM"}
+    assert tags["ATM"]["strike"] == 25000 and tags["ITM"]["strike"] == 24950 and tags["ITM"]["kind"] == "CE"
+    for c in m["buy"]:
+        assert c["stop"] < c["entryZone"][0] <= c["entry"] <= c["entryZone"][1] + 0.5 < c["tp1"] < c["tp2"]
+        assert c["rr2"] > c["rr1"] > 0 and c["lots"] == int(10_000 // c["riskPerLot"])
+        assert c["thetaPerHourLot"] < 0 and c["liquid"]
+    assert abs(tags["ITM"]["delta"]) > abs(tags["ATM"]["delta"])
+    assert m["pick"]["side"] == "buy" and m["pick"]["label"] in (tags["ATM"]["label"], tags["ITM"]["label"])
+    # the selling version of a LONG view: a bull put spread below the stop
+    assert m["sell"] and m["sell"][0]["legs"][0]["kind"] == "PE" and m["sell"][0]["legs"][0]["strike"] <= 24950
+
+
+def test_menu_short_buys_puts_with_itm_above():
+    ch, exp = _menu_chain()
+    u = {"entry": 25000.0, "stop": 25040.0, "tp1": 24940.0, "tp2": 24880.0}
+    m = opt.strike_menu("SHORT", u, ch, exp, NOW, 65, None, {"state": "expensive"}, None, 20.0, NOW + 3 * 3_600_000)
+    tags = {c["tag"]: c for c in m["buy"]}
+    assert tags["ITM"]["strike"] == 25050 and tags["ITM"]["kind"] == "PE"
+    assert m["pick"]["tag"] == "ITM" and "expensive" in m["pick"]["why"]
+
+
+def test_walled_menu_sells_spreads_at_the_walls_and_buys_nothing():
+    ch, exp = _menu_chain()
+    walled = {"walled": True, "support": 24700.0, "resistance": 25500.0}
+    m = opt.strike_menu("LONG", {"entry": 25000.0, "stop": 24960.0, "tp1": 25060.0, "tp2": 25120.0}, ch, exp, NOW, 65,
+                        10_000, {"state": "normal"}, walled, 20.0, NOW + 3 * 3_600_000)
+    assert m["buy"] == [] and m["pick"]["side"] == "sell"
+    short = {(x["legs"][0]["strike"], x["legs"][0]["kind"]) for x in m["sell"]}
+    assert short == {(25500.0, "CE"), (24700.0, "PE")}
+    for x in m["sell"]:
+        assert x["legs"][0]["action"] == "SELL" and x["legs"][1]["action"] == "BUY"
+        assert 0 < x["credit"] < x["width"] and x["maxLossPerLot"] == (x["width"] - x["credit"]) * 65
+    assert any("iron condor" in n for n in m["notes"])

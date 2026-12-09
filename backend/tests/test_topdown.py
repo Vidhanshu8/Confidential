@@ -29,7 +29,7 @@ def test_role_timeframes_default_and_clamp():
 def test_collecting_data_then_valid_plans_only_when_every_stage_passes():
     s = Settings()
     p = build_topdown(_walk(200), 60, s)
-    assert p["verdict"] == "WAIT" and p["direction"] is None and "Collecting data" in p["headline"]
+    assert p["verdict"] == "WAIT" and p["direction"] is None and "Not enough history" in p["headline"]
     cs = _walk(12000, seed=7, drift=0.00004)
     seen = set()
     for k in range(9000, 12000, 25):

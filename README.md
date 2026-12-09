@@ -107,7 +107,17 @@ Forgot the password? It is in `backend/.env`; change it there and restart (every
 
 ## Getting history quickly
 
-Live history starts when you start watching, so **load history first** (Instruments page → *Load price history*):
+**Pages watched with the extension load their own history automatically.** The top-down engine needs about 5 days of
+candles (30 closed 4H candles) before it can judge a setup, so when a page is short of history, or has gaps from when
+the tab was closed, the backend works out the market from the page title and address and loads the missing candles in
+the background: Binance then Yahoo for crypto; OANDA, your MT5 terminal, then Yahoo for gold, silver and forex; Upstox
+for NIFTY / BANKNIFTY; Yahoo futures for US30 / NAS100 / S&P 500. A source is used only if its price is within 2 % of
+the page's; the rest of the difference (spot vs futures, broker vs exchange) is measured on the candles both have and the
+loaded candles are shifted by it, so levels line up with the page. Candles the page sent are never replaced. The panel
+shows which source was used, or why none matched. Each chart page keeps its own history, even on sites that show every
+market at the same spot. `TSA_BACKFILL=0` turns this off.
+
+For instruments you analyse on the dashboard without the extension, **load history first** (Instruments page → *Load price history*):
 
 | Source | Markets | Key | Depth (examples) | Symbol examples |
 |---|---|---|---|---|

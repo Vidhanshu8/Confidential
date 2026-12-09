@@ -140,7 +140,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if missing or not S["bias"]["enough"]:
         need = ", ".join(f"{S[k]['label']} {S[k]['candles']}/{MIN_TF_CANDLES}" for k in ("bias", *missing)
                          if not S[k]["enough"])
-        plan["headline"] = f"Collecting data: {need} closed candles. Load history on the dashboard to start sooner."
+        plan["headline"] = f"Not enough history yet: {need} closed candles."
         return plan
 
     # ---------------------------------------------------------------- 1. bias

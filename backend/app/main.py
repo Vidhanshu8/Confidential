@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
-from . import auth
+from . import auth, backfill
 from . import adapt, forward, india, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
@@ -740,8 +740,12 @@ def ingest(req: IngestRequest):
     r = _refresh(iid)
     p = r["plan"]
     inst = db.get_instrument(iid)
+    # not enough history (or gaps): load it from a free source in the background (backfill.py)
+    hist = backfill.ensure(inst, db.get_candles(iid, backfill.need_candles(inst["candle_sec"])),
+                           f"{req.label} {req.url or ''}", _refresh)
     return {
         "instrumentId": iid,
+        "history": hist,
         "action": r["signal"]["action"],
         "score": r["signal"]["score"],
         "rejected": rejected,

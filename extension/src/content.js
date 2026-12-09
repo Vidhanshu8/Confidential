@@ -34,6 +34,7 @@
   let paperOpen = []; // paper trades running on this instrument (entered in the panel's trade terminal)
   let paperTimer = null;
   let authNeeded = false; // the backend has login on and this extension isn't signed in
+  let lastHist = null;    // automatic history load for this page (backend backfill.py)
   let scoreRule = { take: 70, consider: 55 }; // verdict thresholds (from the backend)
   let approach = { k: null, s: null, msg: '', t: 0 }; // "price approaching the plan's level" alert state
   // India mode: on a NIFTY / BANKNIFTY ... chart the panel shows the intraday index-options read from the backend
@@ -70,7 +71,7 @@
   function sync(newCandles, reset = false) {
     if (!site) return;
     const payload = {
-      key: dataKey(), label: site.label || HOST, host: HOST, url: location.href,
+      key: dataKey(), label: pageLabel(), host: HOST, url: location.href,
       candleSec: settings.candleSec, candles: newCandles, reset,
     };
     chrome.runtime
@@ -78,6 +79,7 @@
       .then((r) => {
         const ok = !!(r && r.ok);
         authNeeded = !!(r && r.status === 401);
+        if (ok && r.body) lastHist = r.body.history || lastHist;
         if (ok && r.body && r.body.instrumentId && r.body.instrumentId !== instrumentId) {
           instrumentId = r.body.instrumentId;
           refreshPaper();
@@ -167,7 +169,29 @@
   // ---------- storage ----------
   const get = (area, key) => new Promise((r) => chrome.storage[area].get(key, (v) => r(v[key])));
   const set = (area, obj) => new Promise((r) => chrome.storage[area].set(obj, r));
-  const dataKey = () => `data:${SITE_KEY}|${site.selector}|${settings.candleSec}`;
+  // Each chart page keeps its own candles: sites like investing.com show every market at the same price element, so
+  // keying by site alone mixed one market's history into another's when you switched charts.
+  let curPath = location.pathname.replace(/\/+$/, '') || '/';
+  const dataKey = () => `data:${SITE_KEY}|${curPath}|${site.selector}|${settings.candleSec}`;
+  const pageLabel = () => (document.title || (site && site.label) || HOST).slice(0, 80);
+  async function checkPageChange() {
+    const p = location.pathname.replace(/\/+$/, '') || '/';
+    if (p === curPath || !site) return false;
+    if (current) { candles.push(current); current = null; }
+    saveData();                       // the old page's candles, under the old key
+    curPath = p;
+    await loadData();
+    lastPlan = lastSize = null;
+    lastHist = null;
+    instrumentId = null;
+    paperOpen = [];
+    jumpTicks = [];
+    notice = '';
+    site.label = pageLabel();
+    sync(candles.slice());
+    render();
+    return true;
+  }
 
   async function loadData() {
     candles = (site && (await get('local', dataKey()))) || [];
@@ -244,6 +268,7 @@
 
   function sample() {
     if (!site) return;
+    if ((location.pathname.replace(/\/+$/, '') || '/') !== curPath) { checkPageChange(); return; }
     let el;
     try {
       el = document.querySelector(site.selector);
@@ -693,7 +718,10 @@
          <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}${p.limitEntry != null ? ` · limit idea ${fmt(p.limitEntry)}` : ''}</div>`
       : poi && poi.lo != null
         ? `<div class="size">Watching <b>${esc(poi.kind)}</b> ${fmt(poi.lo)} – ${fmt(poi.hi)}${p.direction ? ` for a <b>${p.direction === 'LONG' ? 'buy' : 'sell'}</b>` : ''}. Entry, stop-loss and lot size appear when price gets there.</div>`
-        : `<div class="size">No entry, stop-loss or lot size yet: the engine has no setup with levels right now (reasons below).</div>`;
+        : p.stage === 'data'
+          ? `<div class="size">No entry, stop-loss or lot size yet: the engine first needs about 5 days of candles on this market (30 closed 4H candles), and it only has what this page has sent so far.${histHtml()}</div>`
+          : `<div class="size">No entry, stop-loss or lot size yet: the engine has no setup with levels right now${
+            (p.checks || []).length || (p.blockers || []).length || (p.roles || []).length ? ' (reasons below)' : ''}.</div>`;
     const head = p.engine === 'topdown' ? 'Trade plan · top-down SMC/ICT (bias → levels → confirm → entry)' : `Trade plan${tf ? ` · ${tf} closed candles` : ''} (multi-timeframe SMC/ICT)`;
     return `<div class="sub" style="margin-top:4px">${head}</div>
       <div class="sig" style="background:${col};font-size:16px">${esc(title)}</div>
@@ -702,6 +730,16 @@
       ${whyHtml(p)}
       <div class="sub">Took a trade? Enter it in the <b>Trade terminal</b> further down this panel to track it with live P&amp;L.</div>
       ${lastRejected ? `<div class="sub warn-t">Ignored ${lastRejected} bad price reading(s) from the page.</div>` : ''}${extras}`;
+  }
+
+  // ---------- automatic history load (so the engine doesn't have to wait days for the page to send candles) ----------
+  function histHtml() {
+    const h = lastHist;
+    if (!h) return '<br><span class="sub">Past candles will be loaded automatically.</span>';
+    if (h.status === 'loading') return '<br><span class="sub">Loading past candles for this market automatically…</span>';
+    if (h.status === 'done') return `<br><span class="sub pos">History loaded from ${esc(h.source)} (${esc(h.symbol)}): ${h.added} candles${
+      h.shift ? ` · shifted ${h.shift > 0 ? '+' : ''}${fmt(h.shift)} to match this page's price` : ''}. The plan appears with the next candle.</span>`;
+    return `<br><span class="warn-t">Couldn't load past candles automatically: ${esc(h.error || 'unknown error')}. Until it has enough, the engine waits for this page to collect them live (about 5 days).</span>`;
   }
 
   // ---------- "Why this call": the exact checks, blockers and rule that produced the verdict on screen ----------
@@ -992,7 +1030,7 @@
     const candleLbl = settings.candleSec >= 60 ? `${settings.candleSec / 60}m` : `${settings.candleSec}s`;
 
     b.innerHTML = `
-      <div class="sub">${esc(site.label)}</div>
+      <div class="sub">${esc(pageLabel())}</div>
       <div class="sub">Dashboard: ${
         backend.ok === null ? 'connecting…' : backend.ok ? '<span class="pos">● synced</span>' : authNeeded ? '<span class="neg">● sign in needed</span>: sign in further down this panel' : '<span class="neg">● offline</span> (start the backend to keep history)'
       }</div>

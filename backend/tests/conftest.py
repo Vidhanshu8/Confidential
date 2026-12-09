@@ -11,6 +11,7 @@ os.environ["TSA_CALENDAR_URL"] = "http://127.0.0.1:9/disabled"
 os.environ["TSA_AUTO_UPDATE"] = "0"           # no background feed thread in tests
 os.environ["TSA_ORDERFLOW"] = "0"             # no exchange calls
 os.environ["TSA_CONTEXT"] = "0"               # no Yahoo / CFTC calls
+os.environ["TSA_BACKFILL"] = "0"           # no automatic history loads
 os.environ["TSA_FORWARD"] = "0"               # live shadow test off unless a test turns it on
 for k in ("UPSTOX_ACCESS_TOKEN", "DHAN_CLIENT_ID", "DHAN_ACCESS_TOKEN", "SEC_USER_AGENT", "OANDA_API_TOKEN",
           "MT5_PATH", "MT5_LOGIN", "MT5_PASSWORD", "MT5_SERVER", "MT5_UTC_OFFSET_HOURS",

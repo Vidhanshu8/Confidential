@@ -120,6 +120,12 @@ def test_extension_ingest_rejects_bad_tick_and_returns_size():
     p = {"direction": "LONG", "verdict": "TAKE", "entry": 3764.0, "stop": 3758.0, "tp1": 3776.0, "tp2": 3788.0, "target": 3776.0}
     sz = main.plan_size(main.db.get_instrument(iid), p)
     assert sz["ok"] and abs(sz["riskAmount"] - 100) < 5 and sz["contract"]["units"] == 100 and sz["stdLots"] > 0
+    assert sz["preview"] is False
+    # not confirmed yet (WAIT / NO TRADE): still sized, marked as a preview, so the panel can show how much to trade
+    for v in ("WAIT", "NO TRADE"):
+        pv = main.plan_size(main.db.get_instrument(iid), {**p, "verdict": v})
+        assert pv["ok"] and pv["preview"] is True and pv["stdLots"] == sz["stdLots"]
+    assert main.plan_size(main.db.get_instrument(iid), {**p, "entry": None}) is None   # no levels: nothing to size
 
 
 def test_market_fee_defaults():

@@ -33,12 +33,6 @@
   let instrumentId = null; // this page's instrument in the backend (from the ingest reply)
   let paperOpen = []; // paper trades running on this instrument (entered in the panel's trade terminal)
   let paperTimer = null;
-  let lastMarks = null; // SMC / ICT zones and levels for the built-in chart (from the ingest reply)
-  let chart = null;     // globalThis.TSAChart instance inside the panel
-  let chartBars = [];   // closed candles at chartBarsTf from the backend
-  let chartBarsTf = 0;
-  let chartAt = 0;      // last fetch (ms)
-  let chartBusy = false;
   let authNeeded = false; // the backend has login on and this extension isn't signed in
   let scoreRule = { take: 70, consider: 55 }; // verdict thresholds (from the backend)
   let approach = { k: null, s: null, msg: '', t: 0 }; // "price approaching the plan's level" alert state
@@ -93,13 +87,8 @@
           lastPlan = r.body.plan;
           lastSize = r.body.size || null;
           if (r.body.scoreRule) scoreRule = r.body.scoreRule;
-          if (r.body.marks !== undefined) {
-            lastMarks = r.body.marks;
-            updateChart();
-          }
           lastRejected = r.body.rejected || 0;
           planAlert(prevPlan, lastPlan);
-          if (Date.now() - chartAt > 5000) chartTick(true);   // a candle closed: pick up the new bar
         }
         backend.ok = ok;
         render();
@@ -485,7 +474,7 @@
   }
 
   async function setSite(cfg) {
-    site = { ...cfg, chart: site && site.chart, india: site && site.india };
+    site = { ...cfg, india: site && site.india };
     notice = '';
     await set('local', { [SITE_KEY]: site });
     await loadData();
@@ -502,9 +491,6 @@
     lastPlan = lastSize = null;
     instrumentId = null;
     paperOpen = [];
-    lastMarks = null;
-    chartBars = [];
-    updateChart();
     chrome.runtime.sendMessage({ type: 'badge', action: null }).catch(() => {});
     render();
   }
@@ -551,14 +537,7 @@
         .h button:hover{color:#fff}
         .b{padding:10px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b5563 transparent}
         .b::-webkit-scrollbar{width:8px}.b::-webkit-scrollbar-thumb{background:#4b5563;border-radius:4px}.b::-webkit-scrollbar-track{background:transparent}
-        .min .b,.min .cw{display:none}
-        .p.big{width:640px}
-        .cw{flex:none;border-bottom:1px solid #374151;background:#0b1220}
-        .cw[hidden]{display:none}
-        .cw .tb{display:flex;gap:4px;flex-wrap:wrap;align-items:center;padding:4px 6px}
-        .cw .tb .chip{padding:1px 7px}
-        .cw .cv{height:210px}
-        .p.big .cw .cv{height:380px}
+        .min .b{display:none}
         .sub{color:#9ca3af;font-size:11px;overflow-wrap:anywhere}
         .price{font-size:20px;font-weight:600;margin:4px 0}
         .sig{border-radius:8px;padding:8px;text-align:center;font-size:18px;font-weight:700;color:#fff;margin:8px 0 4px}
@@ -604,7 +583,6 @@
       </style>
       <div class="p">
         <div class="h"><b>Trade Signal Assistant</b><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
-        <div class="cw" hidden><div class="tb"></div><div class="cv"></div></div>
         <div class="b"><div class="dyn"></div><div class="tools"><iframe title="Account, trade terminal and settings"></iframe></div></div>
       </div>`;
     document.documentElement.appendChild(host);
@@ -630,16 +608,6 @@
       if (act === 'imode' && site) {
         site.india = a.dataset.m;
         set('local', { [SITE_KEY]: site }).then(() => tickIndia(true));
-      }
-      if (act === 'chart') saveChartCfg({ on: true });
-      if (act === 'chide') saveChartCfg({ on: false });
-      if (act === 'cbig') saveChartCfg({ big: !chartCfg().big });
-      if (act === 'ctf') { saveChartCfg({ tf: Number(a.dataset.tf) }); chartBars = []; chartTick(true); }
-      if (act === 'clayers') { showLayers = !showLayers; chartToolbar(); }
-      if (act === 'clayer') {
-        const L = { ...(chartCfg().layers || {}) };
-        L[a.dataset.l] = L[a.dataset.l] === false;
-        saveChartCfg({ layers: L });
       }
     });
 
@@ -683,9 +651,8 @@
     addEventListener('message', (e) => {
       if (e.source === frame.contentWindow && e.data && Number.isFinite(e.data.tsaPopupH)) frame.style.height = Math.min(4000, e.data.tsaPopupH) + 'px';
     });
-    ui = { host, body: root.querySelector('.dyn'), panel, tools, cw: root.querySelector('.cw'), tb: root.querySelector('.tb'), cv: root.querySelector('.cv') };
+    ui = { host, body: root.querySelector('.dyn'), panel, tools };
     render();
-    layoutChart();
     fit();
   }
 
@@ -715,11 +682,18 @@
     const xr = p.exitRules;
     const exits = xr && p.direction && (live || lock.status === 'active')
       ? `<div class="sub" style="word-break:normal">1m exits: ${xr.invalidation != null ? `close ${p.direction === 'LONG' ? 'below' : 'above'} <b>${fmt(xr.invalidation)}</b> · ` : ''}crash candle ≥ ${fmt(2.5 * xr.atrEntry)} against · opposite 5m CHoCH</div>` : '';
-    const showLv = p.direction && p.entry != null && (live || forming);
+    // Entry / stop / target and the lot size are shown whenever the engine has levels; when it hasn't confirmed the
+    // trade (WAIT / NO TRADE) they are marked as "if it confirms", so a preview is never mistaken for a signal.
+    const showLv = !!(p.direction && p.entry != null && p.stop != null);
+    const preview = showLv && !live && !forming;
+    const poi = p.poi;
     const lv = showLv
-      ? `<div class="lv ${forming ? 'ghost' : ''}"><div>Entry<br><b>${fmt(p.entry)}</b></div><div>Stop-loss<br><b class="neg">${fmt(p.stop)}</b></div><div>Target<br><b class="pos">${fmt(p.target)}</b></div></div>
-         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}</div>`
-      : '';
+      ? `${preview ? `<div class="sub warn-t" style="margin-top:6px">Not a trade yet (${esc(p.verdict || 'WAIT')}): the levels below apply only if the setup confirms.</div>` : ''}
+         <div class="lv ${forming || preview ? 'ghost' : ''}"><div>Entry (${p.direction === 'LONG' ? 'buy' : 'sell'})<br><b>${fmt(p.entry)}</b></div><div>Stop-loss<br><b class="neg">${fmt(p.stop)}</b></div><div>Target<br><b class="pos">${fmt(p.target ?? p.tp1)}</b></div></div>
+         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}${p.limitEntry != null ? ` · limit idea ${fmt(p.limitEntry)}` : ''}</div>`
+      : poi && poi.lo != null
+        ? `<div class="size">Watching <b>${esc(poi.kind)}</b> ${fmt(poi.lo)} – ${fmt(poi.hi)}${p.direction ? ` for a <b>${p.direction === 'LONG' ? 'buy' : 'sell'}</b>` : ''}. Entry, stop-loss and lot size appear when price gets there.</div>`
+        : `<div class="size">No entry, stop-loss or lot size yet: the engine has no setup with levels right now (reasons below).</div>`;
     const head = p.engine === 'topdown' ? 'Trade plan · top-down SMC/ICT (bias → levels → confirm → entry)' : `Trade plan${tf ? ` · ${tf} closed candles` : ''} (multi-timeframe SMC/ICT)`;
     return `<div class="sub" style="margin-top:4px">${head}</div>
       <div class="sig" style="background:${col};font-size:16px">${esc(title)}</div>
@@ -788,7 +762,7 @@
     const s = lastSize;
     if (!s) return '';
     if (!s.ok) return `<div class="size"><b>Position size</b><br><span class="neg">${esc(s.error || 'not available')}</span>${
-      /balance/i.test(s.error || '') ? '<br><span class="sub">Set your balance on the dashboard: Account &amp; Risk.</span>' : ''}</div>`;
+      /balance/i.test(s.error || '') ? '<br><span class="sub">Enter your account amount in <b>Your account</b> further down this panel.</span>' : ''}</div>`;
     const blockers = (s.blockers || []).map((b) => `<div class="neg">■ ${esc(b)}</div>`).join('');
     const notes = (s.notes || []).map((n) => `<div class="sub" style="word-break:normal">▲ ${esc(n)}</div>`).join('');
     const hint = !s.contract && s.lotSize === 1 ? '<div class="sub" style="word-break:normal">Units = 1 per price point. Set lot size / point value in the dashboard Setup for broker lots.</div>' : '';
@@ -797,7 +771,7 @@
         ? `<div class="neg">Your account can afford a stop of at most ${fmt(s.maxStopAtMinSize)} at the smallest size; this setup needs ${fmt(s.stopDistance)}. Skip it.</div>`
         : `<div class="sub">Fits your account: stop ${fmt(s.stopDistance)} (max ${fmt(s.maxStopAtMinSize)} at the smallest size) · min R:R 1:${s.minRR}</div>`)
       : '';
-    return `<div class="size"><b>Position size</b> ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>${fit}
+    return `<div class="size"><b>How much to trade</b>${s.preview ? ' <span class="sub">(if it confirms)</span>' : ''} ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>${fit}
       <span class="qty">${fmtQty(s)}</span><br>
       <span class="sub">risk ${s.riskAmount != null ? s.riskAmount.toFixed(2) : '–'} ${esc(s.currency || '')} (${s.riskPctUsed != null ? s.riskPctUsed.toFixed(2) : '–'}% of account)</span>
       ${blockers}${notes}${hint}</div>`;
@@ -809,97 +783,6 @@
       statusMsg = msg;
       render();
     }
-  }
-
-  // ---------- built-in chart (candles + SMC / ICT zones + levels + entry / SL / TP, drawn by the extension) ----------
-  // Its own price scale, so nothing is calibrated against the site's chart and nothing drifts when that chart moves.
-  const CHART_MS = 30000;
-  let showLayers = false;
-  const chartCfg = () => ({ on: true, tf: 0, big: false, layers: {}, ...((site && site.chart) || {}) });
-  async function saveChartCfg(patch) {
-    if (!site) return;
-    site.chart = { ...chartCfg(), ...patch };
-    await set('local', { [SITE_KEY]: site });
-    layoutChart();
-    updateChart();
-    render();
-  }
-  // Timeframe: the one chosen, else the one the zones were found on (5m for India intraday), never below the base candle.
-  function chartTf() {
-    const base = settings.candleSec || 60;
-    const want = chartCfg().tf || (indiaSym ? 300 : (lastMarks && lastMarks.tf) || 900);
-    return Math.max(base, want);
-  }
-  function resampleLocal(cs, tf) {
-    const ms = tf * 1000, out = [];
-    for (const c of cs) {
-      const t = Math.floor(c.t / ms) * ms;
-      const o = out[out.length - 1];
-      if (o && o.t === t) { o.h = Math.max(o.h, c.h); o.l = Math.min(o.l, c.l); o.c = c.c; }
-      else out.push({ t, o: c.o, h: c.h, l: c.l, c: c.c });
-    }
-    return out;
-  }
-  async function chartTick(force) {
-    if (!site || !chart || !chartCfg().on || chartBusy || document.hidden) return;
-    if (!force && Date.now() - chartAt < CHART_MS) return;
-    const tf = chartTf();
-    if (!instrumentId) { updateChart(); return; }
-    chartBusy = true;
-    try {
-      const r = await api('GET', `/api/instruments/${instrumentId}/bars?tf=${tf}&limit=300`);
-      if (r && r.ok && r.body) { chartBars = r.body.candles || []; chartBarsTf = r.body.tf; }
-    } catch {}
-    chartBusy = false;
-    chartAt = Date.now();
-    updateChart();
-  }
-  function updateChart() {
-    if (!chart || !site) return;
-    const tf = chartTf();
-    let bars = chartBarsTf === tf ? chartBars.slice() : [];
-    const local = current ? candles.concat([current]) : candles;
-    if (!bars.length) bars = resampleLocal(local, tf);   // backend not reached yet: this page's own candles
-    else {
-      // the still-forming bar from this page's live candles
-      const from = bars[bars.length - 1].t + tf * 1000;
-      const rest = resampleLocal(local.filter((c) => c.t >= from), tf);
-      if (rest.length) bars.push(...rest.map((b, i) => (i === rest.length - 1 ? { ...b, forming: true } : b)));
-    }
-    if (bars.length && lastPrice != null) {
-      const l = bars[bars.length - 1] = { ...bars[bars.length - 1] };
-      l.c = lastPrice; l.h = Math.max(l.h, lastPrice); l.l = Math.min(l.l, lastPrice);
-    }
-    chart.set({ candles: bars.slice(-300), tf, marks: currentMarks(), price: lastPrice, layers: chartCfg().layers || {},
-      note: backend.ok === false ? 'Backend offline: the chart fills from this page\'s prices as candles close.' : '' });
-  }
-  function chartToolbar() {
-    if (!ui) return;
-    const c = chartCfg();
-    const base = settings.candleSec || 60;
-    const tfs = [0, 60, 300, 900, 3600, 14400].filter((t) => !t || t >= base);
-    const lbl = (t) => (!t ? 'Auto' : t >= 3600 ? t / 3600 + 'h' : t / 60 + 'm');
-    ui.tb.innerHTML = tfs.map((t) => `<button class="chip${(c.tf || 0) === t ? ' on' : ''}" data-a="ctf" data-tf="${t}">${lbl(t)}</button>`).join('') +
-      `<span style="flex:1"></span><button class="chip${showLayers ? ' on' : ''}" data-a="clayers" title="Choose what is drawn">Layers</button>` +
-      `<button class="chip" data-a="cbig" title="${c.big ? 'Smaller' : 'Bigger'} chart">${c.big ? '⤡' : '⤢'}</button>` +
-      `<button class="chip" data-a="chide" title="Hide the chart">×</button>` +
-      (showLayers ? `<div class="chips" style="width:100%;margin-top:2px">${globalThis.TSAChart.LAYERS.map((n) =>
-        `<button class="chip${(c.layers || {})[n] !== false ? ' on' : ''}" data-a="clayer" data-l="${n}">${n}</button>`).join('')}</div>` : '');
-  }
-  function layoutChart() {
-    if (!ui) return;
-    const c = chartCfg();
-    const show = !!site && c.on && !picking;
-    ui.cw.hidden = !show;
-    ui.panel.classList.toggle('big', show && c.big);
-    if (show && !chart && globalThis.TSAChart) {
-      chart = globalThis.TSAChart.create(ui.cv);
-      chartTick(true);
-    }
-    if (show) { chartToolbar(); if (chart) chart.redraw(); }
-  }
-  function chartBtn() {
-    return chartCfg().on ? '' : `<div class="btns"><button data-a="chart" title="Candles with order blocks, FVGs, liquidity, levels and the trade's entry / stop / targets">Show chart with zones</button></div>`;
   }
 
   // ---------- "price is approaching your level" alert ----------
@@ -984,8 +867,6 @@
       optErr = '';
       optAt = 0;
       optKey = undefined;
-      chartBars = [];
-      chartTick(true);
       render();
     }
     if (!sym || optBusy || backend.ok === false && !force || (!force && Date.now() - optAt < INDIA_MS) || document.hidden) return;
@@ -1003,7 +884,6 @@
     } finally {
       optBusy = false;
       optAt = Date.now();
-      updateChart();
       render();
     }
   }
@@ -1023,20 +903,6 @@
     const b = lastOpt && lastOpt.indexBias;
     if (!b || lastPrice == null || !b.day || !b.day.basis) return 0;
     return Math.abs(lastPrice - (b.spot + b.day.basis)) < Math.abs(lastPrice - b.spot) ? b.day.basis : 0;
-  }
-  function currentMarks() {
-    if (!indiaSym) return lastMarks;
-    const a = lastOpt, b = a && a.indexBias;
-    if (!b) return { zones: [], lines: [] };
-    const sh = indiaShift();
-    const want = { 'PDH': 'key', 'PDL': 'key', 'PDC': 'key', 'CPR top': 'key', 'CPR bottom': 'key', 'OR high': 'key', 'OR low': 'key',
-      'Futures VWAP': 'vwap', 'Call wall': 'cwall', 'Put wall': 'pwall' };
-    const lines = (b.levels || []).filter((l) => want[l.name]).map((l) => ({ kind: want[l.name], price: l.price + sh, label: l.name }));
-    const pk = a.menu && a.menu.pick && a.menu.buy && a.menu.buy.find((c) => c.label === a.menu.pick.label);
-    const p = b.plan;
-    const trade = p && pk ? { direction: p.direction, entry: p.entry + sh, stop: p.stop + sh, tp1: p.tp1 + sh, tp2: p.tp2 + sh,
-      verdict: a.verdict === 'TRADE' ? `BUY ${pk.label}` : 'preview' } : {};
-    return { zones: [], lines, trade };
   }
   function indiaHtml() {
     const modes = ['auto', 'NIFTY', 'BANKNIFTY', 'off'];
@@ -1095,7 +961,6 @@
     if (!ui) return;
     const el = ui.body.querySelector('.price');
     if (el) el.textContent = fmt(lastPrice);
-    updateChart();
     checkApproach();
     renderPaper();
   }
@@ -1103,9 +968,7 @@
   function render() {
     if (!ui) return;
     const b = ui.body;
-    const wantChart = !!site && chartCfg().on && !picking;
     ui.tools.hidden = !!picking;
-    if (ui.cw.hidden === wantChart || (wantChart && !chart)) layoutChart();
     if (picking) {
       b.innerHTML = `<p>${PICK[picking.target].hint}</p>
         <p class="sub">Press Esc to cancel. Nothing on the page is clicked while picking.</p>
@@ -1163,7 +1026,6 @@
         <button data-a="pickvol">${site.volSelector ? 'Re-pick' : 'Add'} volume</button>
         <button data-a="pickbook">${site.bidsSelector ? 'Re-pick' : 'Add'} order book</button>
       </div>
-      ${chartBtn()}
       <div class="btns">
         <button data-a="reset">Clear history</button>
         <button data-a="forget">Stop watching</button>
@@ -1219,6 +1081,5 @@
     }
     tickIndia(true);
     setInterval(() => tickIndia(false), 5000);   // re-detects the index (the page title changes with the symbol)
-    setInterval(() => chartTick(false), 5000);   // fresh closed bars every 30 s
   })();
 })();

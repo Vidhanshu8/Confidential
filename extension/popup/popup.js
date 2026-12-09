@@ -98,7 +98,8 @@ async function signOut() {
 // ---------------------------------------------------------------- account
 async function loadAccount() {
   try {
-    acct = await api('GET', '/api/account');
+    const j = await api('GET', '/api/account');
+    acct = (j && j.account) || j;   // the backend wraps it: { account, presets, emotions }
     $('loginCard').hidden = true;
     $('conn').innerHTML = '<span class="ok">● backend</span>';
     if (await tokenFor(await backend())) {

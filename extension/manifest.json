@@ -38,7 +38,6 @@
         "src/price.js",
         "src/indicators.js",
         "src/signals.js",
-        "src/minichart.js",
         "src/content.js"
       ],
       "run_at": "document_idle"

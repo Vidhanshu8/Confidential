@@ -432,44 +432,6 @@ def smt_partner(inst: dict) -> Optional[dict]:
     return None
 
 
-POI_KIND = {"order block": "OB", "FVG": "FVG", "breaker": "Breaker", "inverse FVG": "IFVG", "BPR": "BPR",
-            "unicorn": "Unicorn"}
-
-
-def chart_marks(p: Optional[dict]) -> Optional[dict]:
-    """What the extension draws on the site's chart: zones (OB / FVG / breaker / IFVG / BPR / unicorn) and lines
-    (liquidity, key levels, entry / stop / targets). Prices only: the overlay maps them to the chart's scale."""
-    if not p:
-        return None
-    sm = p.get("smc") or {}
-    poi = p.get("poi")
-    zones = []
-    for key, kind, cap in (("orderBlocks", "OB", 6), ("fvgs", "FVG", 6), ("breakers", "Breaker", 4),
-                           ("ifvgs", "IFVG", 4), ("bprs", "BPR", 3), ("unicorns", "Unicorn", 3)):
-        for z in (sm.get(key) or [])[-cap:]:
-            role = None
-            if poi and POI_KIND.get(poi["kind"]) == kind and poi["lo"] == z["lo"] and poi["hi"] == z["hi"]:
-                role = poi["status"]
-            zones.append({"kind": kind, "dir": z["dir"], "lo": z["lo"], "hi": z["hi"], "t": z.get("t"),
-                          "tested": z.get("tested"), "ce": z.get("ce"), "brokenT": z.get("brokenT"), "role": role})
-    lines = [{"kind": "bsl", "price": x, "label": "BSL"} for x in (sm.get("bsl") or [])[:3]]
-    lines += [{"kind": "ssl", "price": x, "label": "SSL"} for x in (sm.get("ssl") or [])[:3]]
-    lines += [{"kind": "eqh", "price": x, "label": "EQH"} for x in (sm.get("equalHighs") or [])[:2]]
-    lines += [{"kind": "eql", "price": x, "label": "EQL"} for x in (sm.get("equalLows") or [])[:2]]
-    rg = sm.get("range")
-    if rg:
-        lines.append({"kind": "eq", "price": rg["eq"], "label": "EQ 50%"})
-    for x in p.get("keyLevels") or []:
-        lines.append({"kind": "key", "price": x["price"], "label": x["label"]})
-    ict = p.get("ict") or {}
-    for gk, nm in (("ndog", "NDOG"), ("nwog", "NWOG")):
-        if ict.get(gk):
-            zones.append({"kind": nm, "dir": None, "lo": ict[gk]["lo"], "hi": ict[gk]["hi"], "t": ict[gk]["t"]})
-    trade = {k: p.get(k) for k in ("direction", "entry", "limitEntry", "stop", "tp1", "tp2", "verdict")}
-    return {"zones": zones, "lines": [x for x in lines if x["price"] is not None][:24], "trade": trade,
-            "tf": (p.get("roleTfs") or {}).get("levels") or p.get("planSec")}
-
-
 def core_plan(inst: dict, candles: list[dict], acc: dict) -> dict:
     if not candles:
         return build_plan([], inst["candle_sec"], current_settings())
@@ -790,7 +752,6 @@ def ingest(req: IngestRequest):
                                              "fresh", "killZone")},
         "scoreRule": {"take": TAKE_SCORE, "consider": CONSIDER_SCORE},
         "size": plan_size(inst, p) if p else None,
-        "marks": chart_marks(p),
     }
 
 
@@ -832,18 +793,20 @@ def plan_size(inst: dict, p: dict) -> Optional[dict]:
     """Position size for the plan on screen, with your account's risk rules (same as the Size panel)."""
     if not p.get("direction") or p.get("entry") is None or p.get("stop") is None:
         return None
-    if p.get("verdict") not in ("TAKE", "CONSIDER") and (p.get("lock") or {}).get("status") != "confirming":
-        return None
+    # Sized for every setup with levels, so the panel always shows how much to trade; "preview" marks one the
+    # engine hasn't confirmed (WAIT / NO TRADE): what the size would be if it triggers.
+    live = p.get("verdict") in ("TAKE", "CONSIDER") or (p.get("lock") or {}).get("status") == "confirming"
     try:
         res = size(SizeRequest(instrumentId=inst["id"], direction=p["direction"], entry=p["entry"], stop=p["stop"],
                                targets=[x for x in (p.get("tp1"), p.get("tp2")) if x is not None] or [p.get("target")],
-                               planVerdict=p["verdict"] if p.get("verdict") != "WAIT" else None))
+                               planVerdict=p["verdict"] if live and p.get("verdict") != "WAIT" else None))
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}
     hint = contract_hint(inst, spec_of(inst))
     keep = ("ok", "error", "qty", "lots", "lotSize", "riskAmount", "riskPctUsed", "notional", "allowed", "blockers", "notes")
     out = {k: res.get(k) for k in keep}
     out["blockers"] = (res.get("blockers") or [])[:3]
+    out["preview"] = not live
     out["notes"] = ((res.get("warnings") or []) + (res.get("notes") or []))[:4]
     acc = get_account()
     out["currency"] = acc.get("currency")
@@ -986,17 +949,6 @@ def instrument_detail(instrument_id: int, limit: int = Query(300, ge=10, le=2000
         "totalCandles": len(all_candles),
         "feed": feeds.status(instrument_id),
     }
-
-
-@app.get("/api/instruments/{instrument_id}/bars")
-def instrument_bars(instrument_id: int, tf: int = Query(0, ge=0, le=7 * 86400), limit: int = Query(150, ge=10, le=600)):
-    """Closed candles at timeframe `tf` seconds (0 = the instrument's own), for the extension's built-in chart."""
-    inst = _require(instrument_id)
-    base = inst["candle_sec"]
-    tf = max(base, tf or base)
-    need = min(ANALYSIS_CANDLES, limit * max(1, tf // base) + tf // base)
-    cs = closed_resample(load_candles(instrument_id, need), base, tf)[-limit:]
-    return {"tf": tf, "baseSec": base, "candles": [{k: c.get(k) for k in ("t", "o", "h", "l", "c", "v")} for c in cs]}
 
 
 @app.put("/api/instruments/{instrument_id}/spec")

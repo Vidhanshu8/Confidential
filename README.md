@@ -374,7 +374,7 @@ ones, and names the one thing to fix next week.
 ## The panel: everything in one place
 
 Clicking the extension icon opens or hides the panel on the page; there is no separate popup. Everything is shown open
-in it (no collapsed sections): the chart with zones, the plan and **Why this call**, the indicator snapshot, then sign-in,
+in it (no collapsed sections): the plan with entry, stop-loss, target and how much to trade, **Why this call**, the indicator snapshot, then sign-in,
 account, trade terminal, open trades, your paper results and settings. Sign-in, account, terminal and settings sit in an
 extension page embedded in the panel, so what you type there (the password especially) can't be read by the trading
 site's scripts. Nothing here places an order, and paper trades never change your balance.
@@ -415,26 +415,11 @@ other way blocks the trade.
 | Kill zones and **Silver Bullet** hours (03–04, 10–11, 14–15 NY) | Kill zone check |
 | NY midnight open, **Power of 3 / Judas swing** | Midnight open and PO3 checks |
 | **SMT divergence** (BTC↔ETH, gold↔silver, EUR/USD↔GBP/USD, NIFTY↔BANKNIFTY) | SMT check, when the partner market is also loaded as an instrument |
-| **NDOG / NWOG** opening gaps | Targets (gap CE and far edge) and the panel chart |
+| **NDOG / NWOG** opening gaps | Targets (gap CE and far edge) |
 | **Quasimodo (QM)** reversal | Chart patterns (with double tops, H&S, triangles, flags, breakouts) |
 
 An opposite-side order block, breaker, unicorn, BPR or inverse FVG sitting between entry and TP1 adds a warning to
 take partials before it. Every check has a weight that the adaptive layer tunes from graded live and paper trades.
-
-### Chart with zones (in the panel)
-
-The panel opens with its own chart of the instrument: candles, the order blocks, FVGs, breakers, inverse FVGs, BPRs,
-unicorns and opening gaps (each drawn from the candle it formed on), liquidity lines (BSL/SSL, EQH/EQL), key levels,
-the plan's entry, stop, TP1 and TP2, and the live price. It draws its own price scale, so there is nothing to
-calibrate and nothing drifts when the site's chart zooms or scrolls. Candles come from the backend (closed bars) plus
-the page's live price for the forming bar; without the backend it fills from the page's own candles.
-
-- **Timeframe**: Auto (the timeframe the zones were found on; 5m in India mode), 1m, 5m, 15m, 1h, 4h.
-- **Mouse**: wheel = zoom, drag = scroll back, double-click = back to the latest bars. Hover for the candle's OHLC and,
-  over a zone, what it is, its range and 50% CE and how often it has been tested.
-- **Layers**: OB, FVG, Breaker, IFVG, BPR, Unicorn, Gaps, Liquidity, Levels, OI walls and Trade (saved per site).
-- **⤢** makes the panel wide with a bigger chart; **×** hides the chart (**Show chart with zones** brings it back).
-- **The plan's level** is outlined: ◎ = the zone the plan is waiting for price to reach, ✓ = the zone it is working from.
 
 **Why this call** (on-page panel): the exact reasons behind the verdict on screen.
 - One line with the decision and the rule that produced it: TAKE = score ≥ 70 and no blockers; CONSIDER = 55–69;
@@ -560,8 +545,7 @@ as do Kite and Upstox) the panel detects the index from the site label, page tit
     highlighted, and the hedged spreads to sell.
   * Index bias and OI-flow state, WALLED with the two walls when price is boxed.
   * "Why": every bias check with its vote and weight, then the option checklist.
-  * Key levels. PDH / PDL / PDC, CPR, the opening range, the futures VWAP, the call / put walls (layer "OI walls")
-    and the index plan's entry / stop / targets are drawn on the panel chart (5m by default). If the
+  * Key levels: PDH / PDL / PDC, CPR, the opening range, the futures VWAP and the call / put walls. If the
     page shows the futures (e.g. TradingView `NIFTY1!`) instead of the index, the levels are shifted by the basis.
   * Chips to force an index or turn India mode off for the site. It refreshes every 30 s and notifies once when a new
     TRADE or SELL (walled) call appears. The generic crypto / forex plan is still there, collapsed, below.

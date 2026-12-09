@@ -96,15 +96,10 @@ def test_api_flow():
     assert client.get(f"/api/instruments/{iid}").status_code == 404
 
 
-def test_bars_endpoint_resamples_closed_candles():
+def test_account_quick_saves_and_reads_back():
+    """The extension saves with /api/account/quick and reads GET /api/account, which wraps it in "account"."""
     client = TestClient(app)
-    cs = make_candles(130, seed=3)
-    iid = client.post("/api/ingest", json={"key": "bars-test", "label": "Bars", "host": "t", "candleSec": 60,
-                                           "candles": cs, "reset": True}).json()["instrumentId"]
-    r = client.get(f"/api/instruments/{iid}/bars?tf=900&limit=50").json()
-    assert r["tf"] == 900 and r["baseSec"] == 60
-    bars = r["candles"]
-    assert bars and all(b["t"] % 900_000 == 0 for b in bars)
-    assert all(b["l"] <= min(b["o"], b["c"]) and b["h"] >= max(b["o"], b["c"]) for b in bars)
-    assert bars[-1]["t"] + 900_000 <= cs[-1]["t"] + 60_000          # the forming 15m bucket is left out
-    assert client.get(f"/api/instruments/{iid}/bars?tf=30").json()["tf"] == 60   # never below the base candle
+    r = client.post("/api/account/quick", json={"balance": 2500, "currency": "usd", "riskPct": 1, "minRR": 3, "leverage": 100})
+    assert r.status_code == 200 and r.json()["balance"] == 2500
+    acc = client.get("/api/account").json()["account"]
+    assert acc["balance"] == 2500 and acc["currency"] == "USD" and acc["riskPct"] == 1 and acc["leverage"] == 100

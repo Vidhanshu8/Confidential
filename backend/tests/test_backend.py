@@ -94,3 +94,17 @@ def test_api_flow():
 
     assert client.delete(f"/api/instruments/{iid}").status_code == 200
     assert client.get(f"/api/instruments/{iid}").status_code == 404
+
+
+def test_bars_endpoint_resamples_closed_candles():
+    client = TestClient(app)
+    cs = make_candles(130, seed=3)
+    iid = client.post("/api/ingest", json={"key": "bars-test", "label": "Bars", "host": "t", "candleSec": 60,
+                                           "candles": cs, "reset": True}).json()["instrumentId"]
+    r = client.get(f"/api/instruments/{iid}/bars?tf=900&limit=50").json()
+    assert r["tf"] == 900 and r["baseSec"] == 60
+    bars = r["candles"]
+    assert bars and all(b["t"] % 900_000 == 0 for b in bars)
+    assert all(b["l"] <= min(b["o"], b["c"]) and b["h"] >= max(b["o"], b["c"]) for b in bars)
+    assert bars[-1]["t"] + 900_000 <= cs[-1]["t"] + 60_000          # the forming 15m bucket is left out
+    assert client.get(f"/api/instruments/{iid}/bars?tf=30").json()["tf"] == 60   # never below the base candle

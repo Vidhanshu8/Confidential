@@ -24,6 +24,20 @@ async function jsonHeaders(url) {
   return t ? { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } : { 'Content-Type': 'application/json' };
 }
 
+// The toolbar icon opens / hides the panel on the page (everything lives in the panel; there is no separate popup).
+chrome.action.onClicked.addListener(async (tab) => {
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: 'togglePanel' });
+  } catch {
+    chrome.notifications.create({
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: 'Trade Signal Assistant',
+      message: 'The panel can\'t open on this tab. Reload the tab (pages opened before the extension loaded need it); browser pages like chrome:// can\'t be used.',
+    });
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab && sender.tab.id;
 

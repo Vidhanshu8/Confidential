@@ -988,6 +988,17 @@ def instrument_detail(instrument_id: int, limit: int = Query(300, ge=10, le=2000
     }
 
 
+@app.get("/api/instruments/{instrument_id}/bars")
+def instrument_bars(instrument_id: int, tf: int = Query(0, ge=0, le=7 * 86400), limit: int = Query(150, ge=10, le=600)):
+    """Closed candles at timeframe `tf` seconds (0 = the instrument's own), for the extension's built-in chart."""
+    inst = _require(instrument_id)
+    base = inst["candle_sec"]
+    tf = max(base, tf or base)
+    need = min(ANALYSIS_CANDLES, limit * max(1, tf // base) + tf // base)
+    cs = closed_resample(load_candles(instrument_id, need), base, tf)[-limit:]
+    return {"tf": tf, "baseSec": base, "candles": [{k: c.get(k) for k in ("t", "o", "h", "l", "c", "v")} for c in cs]}
+
+
 @app.put("/api/instruments/{instrument_id}/spec")
 def put_spec(instrument_id: int, body: SpecModel):
     _require(instrument_id)

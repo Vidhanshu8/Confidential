@@ -16,8 +16,10 @@
       button.primary { background: #2563eb; } button.primary:hover { background: #1d4ed8; }
       button.buy.on { background: #15803d; } button.sell.on { background: #b91c1c; }
       button.danger { background: #b91c1c; flex: 0 0 auto; padding: 4px 10px; }
-      details { margin-top: 10px; }
-      summary { cursor: pointer; color: #9ca3af; }
+      /* inside the on-page panel */
+      body.embed { width: auto; background: #111827; }
+      body.embed header { padding: 6px 10px; font-weight: 400; font-size: 12px; }
+      body.embed .hide-embed { display: none !important; }
       label { display: flex; justify-content: space-between; align-items: center; margin: 5px 0; gap: 8px; }
       input, select { background: #111827; color: #e5e7eb; border: 1px solid #374151; border-radius: 4px; padding: 3px 5px; width: 120px; font: inherit; }
       input[type='checkbox'] { width: auto; }
@@ -37,7 +39,7 @@
     </style>
   </head>
   <body>
-    <header><span>Trade Signal Assistant</span><span class="sub" id="conn"></span></header>
+    <header><span class="hide-embed">Trade Signal Assistant</span><span class="sub" id="conn"></span></header>
     <main>
       <!-- 0. sign in: only when the backend has login turned on -->
       <div class="card" id="loginCard" hidden>
@@ -66,7 +68,7 @@
       </div>
 
       <!-- 2. the setup on this page -->
-      <div class="card" id="status">Loading…</div>
+      <div class="card hide-embed" id="status">Loading…</div>
 
       <!-- 3. trade terminal (paper) -->
       <div class="card">
@@ -87,13 +89,13 @@
       <div class="card" id="statsBox"></div>
 
       <div class="row">
-        <button id="pick">Pick price element</button>
-        <button id="toggle">Show / hide panel</button>
+        <button id="pick" class="hide-embed">Pick price element</button>
+        <button id="toggle" class="hide-embed">Show / hide panel</button>
         <button id="dash">Dashboard</button>
       </div>
 
-      <details>
-        <summary>Settings</summary>
+      <div class="card">
+        <b>Settings</b>
         <label>Candle size
           <select id="candleSec">
             <option value="5">5 seconds</option>
@@ -115,8 +117,8 @@
         <div class="err" id="err"></div>
         <div class="row"><button class="primary" id="save">Save</button></div>
         <div class="sub">Candle size should stay at 1 minute for the top-down engine (it builds 5m / 15m / 4h itself).</div>
-      </details>
-      <div class="disc">Suggestions only, not financial advice. Never places trades.</div>
+      </div>
+      <div class="disc hide-embed">Suggestions only, not financial advice. Never places trades.</div>
     </main>
     <script src="popup.js"></script>
   </body>

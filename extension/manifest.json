@@ -3,14 +3,19 @@
   "name": "Trade Signal Assistant",
   "version": "1.0.0",
   "description": "Platform-agnostic trading signals. Pick the price on any trading site and get BUY / SELL / HOLD suggestions. Never places orders.",
-  "permissions": ["storage", "notifications"],
-  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*"],
+  "permissions": [
+    "storage",
+    "notifications"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "background": {
     "service_worker": "src/background.js"
   },
   "action": {
-    "default_popup": "popup/popup.html",
-    "default_title": "Trade Signal Assistant",
+    "default_title": "Trade Signal Assistant: show / hide the panel",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -24,9 +29,32 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*", "file:///*"],
-      "js": ["src/price.js", "src/indicators.js", "src/signals.js", "src/overlay.js", "src/content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file:///*"
+      ],
+      "js": [
+        "src/price.js",
+        "src/indicators.js",
+        "src/signals.js",
+        "src/minichart.js",
+        "src/content.js"
+      ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "popup/popup.html",
+        "popup/popup.js"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file:///*"
+      ]
     }
   ]
 }

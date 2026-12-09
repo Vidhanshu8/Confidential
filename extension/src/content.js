@@ -31,12 +31,16 @@
   let lastPlan = null; // deep analysis from the backend (multi-timeframe SMC/ICT), confirmed + locked
   let lastSize = null; // position size for that plan, from the account's risk rules
   let instrumentId = null; // this page's instrument in the backend (from the ingest reply)
-  let paperOpen = []; // paper trades running on this instrument (entered in the extension popup's terminal)
+  let paperOpen = []; // paper trades running on this instrument (entered in the panel's trade terminal)
   let paperTimer = null;
-  let lastMarks = null; // SMC / ICT zones and levels for the on-chart overlay (from the ingest reply)
-  let overlay = null;   // globalThis.TSAOverlay instance, drawn over the site's chart once calibrated
+  let lastMarks = null; // SMC / ICT zones and levels for the built-in chart (from the ingest reply)
+  let chart = null;     // globalThis.TSAChart instance inside the panel
+  let chartBars = [];   // closed candles at chartBarsTf from the backend
+  let chartBarsTf = 0;
+  let chartAt = 0;      // last fetch (ms)
+  let chartBusy = false;
+  let authNeeded = false; // the backend has login on and this extension isn't signed in
   let scoreRule = { take: 70, consider: 55 }; // verdict thresholds (from the backend)
-  let whyOpen = true; // "Why this call" section expanded
   let approach = { k: null, s: null, msg: '', t: 0 }; // "price approaching the plan's level" alert state
   // India mode: on a NIFTY / BANKNIFTY ... chart the panel shows the intraday index-options read from the backend
   // (index bias, ATM / ITM strikes to buy, hedged spreads to sell, walled) instead of the crypto / forex plan.
@@ -79,6 +83,7 @@
       .sendMessage({ type: 'sync', payload })
       .then((r) => {
         const ok = !!(r && r.ok);
+        authNeeded = !!(r && r.status === 401);
         if (ok && r.body && r.body.instrumentId && r.body.instrumentId !== instrumentId) {
           instrumentId = r.body.instrumentId;
           refreshPaper();
@@ -90,10 +95,11 @@
           if (r.body.scoreRule) scoreRule = r.body.scoreRule;
           if (r.body.marks !== undefined) {
             lastMarks = r.body.marks;
-            if (overlay && !indiaSym) overlay.setMarks(lastMarks, lastPrice);
+            updateChart();
           }
           lastRejected = r.body.rejected || 0;
           planAlert(prevPlan, lastPlan);
+          if (Date.now() - chartAt > 5000) chartTick(true);   // a candle closed: pick up the new bar
         }
         backend.ok = ok;
         render();
@@ -101,7 +107,7 @@
       .catch(() => { if (backend.ok !== false) { backend.ok = false; render(); } });
   }
 
-  // ---------- paper trades (terminal in the popup; they run live here so they stay visible on the chart) ----------
+  // ---------- paper trades (entered in the panel's terminal; they run live here with P&L) ----------
   function api(method, path, body) {
     return chrome.runtime.sendMessage({ type: 'api', method, path, body });
   }
@@ -479,7 +485,7 @@
   }
 
   async function setSite(cfg) {
-    site = { ...cfg, overlay: site && site.overlay, india: site && site.india };
+    site = { ...cfg, chart: site && site.chart, india: site && site.india };
     notice = '';
     await set('local', { [SITE_KEY]: site });
     await loadData();
@@ -497,7 +503,8 @@
     instrumentId = null;
     paperOpen = [];
     lastMarks = null;
-    if (overlay) overlay.setMarks(null);
+    chartBars = [];
+    updateChart();
     chrome.runtime.sendMessage({ type: 'badge', action: null }).catch(() => {});
     render();
   }
@@ -537,13 +544,21 @@
     root.innerHTML = `
       <style>
         :host{all:initial}
-        .p{width:300px;font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:#111827;border:1px solid #374151;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);overflow:hidden}
-        .h{display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2937;cursor:move;user-select:none}
+        .p{width:300px;display:flex;flex-direction:column;max-height:calc(100vh - 32px);font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:#111827;border:1px solid #374151;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);overflow:hidden}
+        .h{flex:none;display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2937;cursor:move;user-select:none}
         .h b{flex:1;font-size:13px}
         .h button{background:none;border:0;color:#9ca3af;font-size:16px;cursor:pointer;padding:0 4px}
         .h button:hover{color:#fff}
-        .b{padding:10px}
-        .min .b{display:none}
+        .b{padding:10px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b5563 transparent}
+        .b::-webkit-scrollbar{width:8px}.b::-webkit-scrollbar-thumb{background:#4b5563;border-radius:4px}.b::-webkit-scrollbar-track{background:transparent}
+        .min .b,.min .cw{display:none}
+        .p.big{width:640px}
+        .cw{flex:none;border-bottom:1px solid #374151;background:#0b1220}
+        .cw[hidden]{display:none}
+        .cw .tb{display:flex;gap:4px;flex-wrap:wrap;align-items:center;padding:4px 6px}
+        .cw .tb .chip{padding:1px 7px}
+        .cw .cv{height:210px}
+        .p.big .cw .cv{height:380px}
         .sub{color:#9ca3af;font-size:11px;overflow-wrap:anywhere}
         .price{font-size:20px;font-weight:600;margin:4px 0}
         .sig{border-radius:8px;padding:8px;text-align:center;font-size:18px;font-weight:700;color:#fff;margin:8px 0 4px}
@@ -563,7 +578,7 @@
         .chip.on{background:#1e3a8a;color:#dbeafe;border-color:#3b82f6}
         .warn.approach{background:#1e3a8a;color:#dbeafe}
         .why{margin-top:8px;background:#111827;border:1px solid #374151;border-radius:6px;padding:6px 8px}
-        .why summary{cursor:pointer;font-weight:600;font-size:12px;color:#e5e7eb}
+        .sec-h{font-weight:600;font-size:12px;color:#e5e7eb;margin-bottom:2px}
         .why-d{font-size:12px;color:#e5e7eb;margin:6px 0 4px;word-break:normal}
         .why-h{font-size:11px;font-weight:600;margin:6px 0 2px;text-transform:uppercase;letter-spacing:.03em;color:#9ca3af}
         .why-r{display:flex;gap:6px;align-items:baseline;font-size:12px;margin:2px 0;word-break:normal}
@@ -583,12 +598,14 @@
         .btns .danger{background:#b91c1c}.btns .danger:hover{background:#991b1b}
         .pat{font-size:11px;margin:4px 0}
         .paper.picked{border-color:#22c55e;box-shadow:0 0 0 1px #22c55e inset}
-        details.quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
-        details.quick summary{cursor:pointer;font-size:12px}
+        .quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
+        .tools{margin:0 -10px -10px;border-top:1px solid #374151}
+        .tools iframe{display:block;width:100%;height:600px;border:0;background:#111827}
       </style>
       <div class="p">
         <div class="h"><b>Trade Signal Assistant</b><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
-        <div class="b"></div>
+        <div class="cw" hidden><div class="tb"></div><div class="cv"></div></div>
+        <div class="b"><div class="dyn"></div><div class="tools"><iframe title="Account, trade terminal and settings"></iframe></div></div>
       </div>`;
     document.documentElement.appendChild(host);
     const panel = root.querySelector('.p');
@@ -599,7 +616,6 @@
       if (!a) return;
       const act = a.dataset.a;
       if (act === 'min') panel.classList.toggle('min');
-      if (act === 'why') { e.preventDefault(); whyOpen = !whyOpen; render(); }
       if (act === 'close') host.style.display = 'none';
       if (act === 'pick') startPicker('price');
       if (act === 'pickvol') startPicker('volume');
@@ -615,14 +631,27 @@
         site.india = a.dataset.m;
         set('local', { [SITE_KEY]: site }).then(() => tickIndia(true));
       }
-      if (act === 'chart' && ensureOverlay()) overlay.calibrated() ? overlay.toggle(!overlay.on()).then(render) : overlay.calibrate(true);
-      if (act === 'realign' && ensureOverlay()) overlay.realign();
-      if (act === 'recal' && ensureOverlay()) overlay.calibrate(true);
-      if (act === 'layer' && ensureOverlay()) {
-        const l = overlay.layers().find((x) => x.name === a.dataset.l);
-        if (l) overlay.setLayer(l.name, !l.on).then(render);
+      if (act === 'chart') saveChartCfg({ on: true });
+      if (act === 'chide') saveChartCfg({ on: false });
+      if (act === 'cbig') saveChartCfg({ big: !chartCfg().big });
+      if (act === 'ctf') { saveChartCfg({ tf: Number(a.dataset.tf) }); chartBars = []; chartTick(true); }
+      if (act === 'clayers') { showLayers = !showLayers; chartToolbar(); }
+      if (act === 'clayer') {
+        const L = { ...(chartCfg().layers || {}) };
+        L[a.dataset.l] = L[a.dataset.l] === false;
+        saveChartCfg({ layers: L });
       }
     });
+
+    // Keep the whole panel on screen: its body scrolls when the content is taller than the space left.
+    const fit = () => {
+      const r = host.getBoundingClientRect();
+      const free = host.style.top && host.style.top !== 'auto' ? innerHeight - r.top - 8 : innerHeight - 32;
+      panel.style.maxHeight = Math.max(120, free) + 'px';
+    };
+    addEventListener('resize', fit);
+    // Scrolling inside the panel must not zoom or scroll the chart underneath.
+    body.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
 
     // drag
     const header = root.querySelector('.h');
@@ -634,8 +663,10 @@
         host.style.left = Math.max(0, Math.min(innerWidth - 60, ev.clientX - dx)) + 'px';
         host.style.top = Math.max(0, Math.min(innerHeight - 30, ev.clientY - dy)) + 'px';
         host.style.right = host.style.bottom = 'auto';
+        fit();
       };
       const up = () => {
+        fit();
         removeEventListener('mousemove', move, true);
         removeEventListener('mouseup', up, true);
       };
@@ -644,8 +675,18 @@
       e.preventDefault();
     });
 
-    ui = { host, body };
+    // Account, sign-in, trade terminal, open trades, results and settings: the extension's own page, embedded so what
+    // you type there (the password especially) stays out of reach of the trading site's scripts.
+    const tools = root.querySelector('.tools');
+    const frame = tools.querySelector('iframe');
+    frame.src = chrome.runtime.getURL('popup/popup.html?embed=1');
+    addEventListener('message', (e) => {
+      if (e.source === frame.contentWindow && e.data && Number.isFinite(e.data.tsaPopupH)) frame.style.height = Math.min(4000, e.data.tsaPopupH) + 'px';
+    });
+    ui = { host, body: root.querySelector('.dyn'), panel, tools, cw: root.querySelector('.cw'), tb: root.querySelector('.tb'), cv: root.querySelector('.cv') };
     render();
+    layoutChart();
+    fit();
   }
 
   function hidePanel() {
@@ -656,7 +697,9 @@
     const extras = `<div class="sub">Volume: ${site.volSelector ? (lastVol != null ? fmt(lastVol) : 'not readable') : 'not connected'} ·
       Order book: ${site.bidsSelector ? (lastBook && lastBook.levels ? `${lastBook.levels} levels, imbalance ${(Math.round(lastBook.imbalance * 100) || 0) > 0 ? '+' : ''}${Math.round(lastBook.imbalance * 100) || 0}%` : 'not readable') : 'not connected'}</div>`;
     const p = lastPlan;
-    if (!p) return (backend.ok ? '<div class="sub">Trade plan: waiting for the next candle…</div>' : '<div class="warn">Start the backend for the trade plan (entry, stop, target, size).</div>') + extras;
+    if (!p) return (backend.ok ? '<div class="sub">Trade plan: waiting for the next candle…</div>' : authNeeded
+      ? '<div class="warn">The backend needs a sign-in: sign in further down this panel to get the trade plan and its reasons.</div>'
+      : '<div class="warn">Start the backend for the trade plan (entry, stop, target, size) and its reasons.</div>') + extras;
     const lock = p.lock || {};
     const live = p.verdict === 'TAKE' || p.verdict === 'CONSIDER';
     const forming = lock.status === 'confirming';
@@ -683,7 +726,7 @@
       ${status}
       <div class="sub" style="color:#d1d5db;word-break:normal">${esc(p.headline || '')}</div>${ladder}${patHtml(p)}${lv}${exits}${showLv ? sizeHtml() : ''}
       ${whyHtml(p)}
-      <div class="sub">Took a trade? Click the extension icon → <b>Trade terminal</b> to run it here with live P&amp;L.</div>
+      <div class="sub">Took a trade? Enter it in the <b>Trade terminal</b> further down this panel to track it with live P&amp;L.</div>
       ${lastRejected ? `<div class="sub warn-t">Ignored ${lastRejected} bad price reading(s) from the page.</div>` : ''}${extras}`;
   }
 
@@ -723,7 +766,7 @@
     const asOf = lock.status === 'active' && p.whyAt
       ? `<div class="sub">These are the reasons from when the setup confirmed (${ts} candle). The latest candle alone reads ${esc((p.fresh && p.fresh.verdict) || '–')}${p.fresh && p.fresh.direction ? ' ' + esc(p.fresh.direction) : ''}; the locked call stands until its stop, target or an exit rule.</div>` : '';
     const warns = (p.warnings || []).slice(0, 4);
-    return `<details class="why"${whyOpen ? ' open' : ''}><summary data-a="why">Why ${esc(v || '')}${esc(side)}: ${pass.length} for · ${fail.length} against${checks.length ? (scored ? ` · score ${p.score}/100` : ` · ${pct}% so far`) : ''}</summary>
+    return `<div class="why"><div class="sec-h">Why ${esc(v || '')}${esc(side)}: ${pass.length} for · ${fail.length} against${checks.length ? (scored ? ` · score ${p.score}/100` : ` · ${pct}% so far`) : ''}</div>
       <div class="why-d">${decide}</div>
       ${blockers.map((b) => `<div class="why-r"><b class="neg">⛔</b><span>${esc(b)}</span><i></i></div>`).join('')}
       ${adjusted}${asOf}
@@ -732,7 +775,7 @@
       ${na.length ? `<div class="why-h">Not counted (no data)</div>${na.map((c) => row(c, '–', '', '')).join('')}` : ''}
       ${warns.length ? `<div class="why-h warn-t">Warnings</div>${warns.map((w) => `<div class="why-r"><b class="warn-t">⚠</b><span>${esc(w)}</span><i></i></div>`).join('')}` : ''}
       <div class="sub" style="margin-top:4px">${scored ? '' : `Not scored yet: the score is set when all four steps are done. So far ${got}/${avail} pts (${pct}%). `}Score = points of passed checks ÷ points of checks that could be judged${scored ? ` (${got}/${avail || 0})` : ''}. TAKE ≥ ${scoreRule.take}, CONSIDER ≥ ${scoreRule.consider}; any ⛔ blocker means NO TRADE. Weights adapt from graded live and paper trades.</div>
-    </details>`;
+    </div>`;
   }
 
   function patHtml(p) {
@@ -768,30 +811,95 @@
     }
   }
 
-  // ---------- on-chart overlay (order blocks, FVGs, breakers, liquidity, entry / SL / TP on the site's own chart) ----------
-  function ensureOverlay() {
-    if (overlay) return overlay;
-    if (!site || !globalThis.TSAOverlay) return null;
-    overlay = globalThis.TSAOverlay.create({
-      getCfg: () => site && site.overlay,
-      saveCfg: async (cfg) => { if (!site) return; site.overlay = cfg; await set('local', { [SITE_KEY]: site }); },
-      cssPath,
-      onChange: render,
-    });
-    overlay.setMarks(currentMarks(), lastPrice);
-    return overlay;
+  // ---------- built-in chart (candles + SMC / ICT zones + levels + entry / SL / TP, drawn by the extension) ----------
+  // Its own price scale, so nothing is calibrated against the site's chart and nothing drifts when that chart moves.
+  const CHART_MS = 30000;
+  let showLayers = false;
+  const chartCfg = () => ({ on: true, tf: 0, big: false, layers: {}, ...((site && site.chart) || {}) });
+  async function saveChartCfg(patch) {
+    if (!site) return;
+    site.chart = { ...chartCfg(), ...patch };
+    await set('local', { [SITE_KEY]: site });
+    layoutChart();
+    updateChart();
+    render();
   }
-  function overlayBtns() {
-    const on = !!(site && site.overlay && site.overlay.cal);
-    const vis = on && site.overlay.on;
-    return `<div class="btns">
-        <button data-a="chart" title="Draw order blocks, FVGs, breakers, liquidity and the trade levels on this site's chart">${
-          !on ? 'Draw zones on chart' : vis ? 'Hide chart zones' : 'Show chart zones'}</button>
-        ${on ? '<button data-a="realign" title="The chart rescaled? Click the live price on it to line the drawing back up">Re-align</button>' +
-          '<button data-a="recal" title="Calibrate again: drag the chart area, then two price levels">Re-calibrate</button>' : ''}
-      </div>${on && vis && overlay ? `<div class="chips">${overlay.layers().map((l) =>
-        `<button class="chip${l.on ? ' on' : ''}" data-a="layer" data-l="${l.name}">${l.name}</button>`).join('')}</div>
-      <div class="sub">Hover a zone's ⓘ label for what it is. The white line is the live price: if it is not on the chart&rsquo;s price, press Re-align.</div>` : ''}`;
+  // Timeframe: the one chosen, else the one the zones were found on (5m for India intraday), never below the base candle.
+  function chartTf() {
+    const base = settings.candleSec || 60;
+    const want = chartCfg().tf || (indiaSym ? 300 : (lastMarks && lastMarks.tf) || 900);
+    return Math.max(base, want);
+  }
+  function resampleLocal(cs, tf) {
+    const ms = tf * 1000, out = [];
+    for (const c of cs) {
+      const t = Math.floor(c.t / ms) * ms;
+      const o = out[out.length - 1];
+      if (o && o.t === t) { o.h = Math.max(o.h, c.h); o.l = Math.min(o.l, c.l); o.c = c.c; }
+      else out.push({ t, o: c.o, h: c.h, l: c.l, c: c.c });
+    }
+    return out;
+  }
+  async function chartTick(force) {
+    if (!site || !chart || !chartCfg().on || chartBusy || document.hidden) return;
+    if (!force && Date.now() - chartAt < CHART_MS) return;
+    const tf = chartTf();
+    if (!instrumentId) { updateChart(); return; }
+    chartBusy = true;
+    try {
+      const r = await api('GET', `/api/instruments/${instrumentId}/bars?tf=${tf}&limit=300`);
+      if (r && r.ok && r.body) { chartBars = r.body.candles || []; chartBarsTf = r.body.tf; }
+    } catch {}
+    chartBusy = false;
+    chartAt = Date.now();
+    updateChart();
+  }
+  function updateChart() {
+    if (!chart || !site) return;
+    const tf = chartTf();
+    let bars = chartBarsTf === tf ? chartBars.slice() : [];
+    const local = current ? candles.concat([current]) : candles;
+    if (!bars.length) bars = resampleLocal(local, tf);   // backend not reached yet: this page's own candles
+    else {
+      // the still-forming bar from this page's live candles
+      const from = bars[bars.length - 1].t + tf * 1000;
+      const rest = resampleLocal(local.filter((c) => c.t >= from), tf);
+      if (rest.length) bars.push(...rest.map((b, i) => (i === rest.length - 1 ? { ...b, forming: true } : b)));
+    }
+    if (bars.length && lastPrice != null) {
+      const l = bars[bars.length - 1] = { ...bars[bars.length - 1] };
+      l.c = lastPrice; l.h = Math.max(l.h, lastPrice); l.l = Math.min(l.l, lastPrice);
+    }
+    chart.set({ candles: bars.slice(-300), tf, marks: currentMarks(), price: lastPrice, layers: chartCfg().layers || {},
+      note: backend.ok === false ? 'Backend offline: the chart fills from this page\'s prices as candles close.' : '' });
+  }
+  function chartToolbar() {
+    if (!ui) return;
+    const c = chartCfg();
+    const base = settings.candleSec || 60;
+    const tfs = [0, 60, 300, 900, 3600, 14400].filter((t) => !t || t >= base);
+    const lbl = (t) => (!t ? 'Auto' : t >= 3600 ? t / 3600 + 'h' : t / 60 + 'm');
+    ui.tb.innerHTML = tfs.map((t) => `<button class="chip${(c.tf || 0) === t ? ' on' : ''}" data-a="ctf" data-tf="${t}">${lbl(t)}</button>`).join('') +
+      `<span style="flex:1"></span><button class="chip${showLayers ? ' on' : ''}" data-a="clayers" title="Choose what is drawn">Layers</button>` +
+      `<button class="chip" data-a="cbig" title="${c.big ? 'Smaller' : 'Bigger'} chart">${c.big ? '⤡' : '⤢'}</button>` +
+      `<button class="chip" data-a="chide" title="Hide the chart">×</button>` +
+      (showLayers ? `<div class="chips" style="width:100%;margin-top:2px">${globalThis.TSAChart.LAYERS.map((n) =>
+        `<button class="chip${(c.layers || {})[n] !== false ? ' on' : ''}" data-a="clayer" data-l="${n}">${n}</button>`).join('')}</div>` : '');
+  }
+  function layoutChart() {
+    if (!ui) return;
+    const c = chartCfg();
+    const show = !!site && c.on && !picking;
+    ui.cw.hidden = !show;
+    ui.panel.classList.toggle('big', show && c.big);
+    if (show && !chart && globalThis.TSAChart) {
+      chart = globalThis.TSAChart.create(ui.cv);
+      chartTick(true);
+    }
+    if (show) { chartToolbar(); if (chart) chart.redraw(); }
+  }
+  function chartBtn() {
+    return chartCfg().on ? '' : `<div class="btns"><button data-a="chart" title="Candles with order blocks, FVGs, liquidity, levels and the trade's entry / stop / targets">Show chart with zones</button></div>`;
   }
 
   // ---------- "price is approaching your level" alert ----------
@@ -876,7 +984,8 @@
       optErr = '';
       optAt = 0;
       optKey = undefined;
-      if (overlay) overlay.setMarks(currentMarks(), lastPrice);
+      chartBars = [];
+      chartTick(true);
       render();
     }
     if (!sym || optBusy || backend.ok === false && !force || (!force && Date.now() - optAt < INDIA_MS) || document.hidden) return;
@@ -894,7 +1003,7 @@
     } finally {
       optBusy = false;
       optAt = Date.now();
-      if (overlay) overlay.setMarks(currentMarks(), lastPrice);
+      updateChart();
       render();
     }
   }
@@ -974,10 +1083,10 @@
       ${m.buy.length ? m.buy.map(card).join('') : ''}
       ${m.sell.length ? `<div class="sub" style="margin-top:4px">Selling (hedged, defined risk)</div>${m.sell.map(spread).join('')}` : ''}
       ${(m.notes || []).map((n) => `<div class="sub">${esc(n)}</div>`).join('')}
-      <details class="why"${whyOpen ? ' open' : ''}><summary data-a="why">Why ${esc(b.bias || '')}: ${pro} for · ${con} against · ${b.coverage ?? 0}% of checks have data</summary>
+      <div class="why"><div class="sec-h">Why ${esc(b.bias || '')}: ${pro} for · ${con} against · ${b.coverage ?? 0}% of checks have data</div>
         ${votes}<div class="sub" style="margin-top:4px">Option checklist</div>${optChecks}
         <div class="sub">Score = weighted votes (▲ +1, ▼ −1) over the checks with data; ±${(b.rule && b.rule.biasAt) || 30} calls a direction.
-          No new trades after ${(b.rule && b.rule.noNewAfter) || '14:45'}, exit by ${(b.rule && b.rule.exitBy) || '15:15'}.</div></details>
+          No new trades after ${(b.rule && b.rule.noNewAfter) || '14:45'}, exit by ${(b.rule && b.rule.exitBy) || '15:15'}.</div></div>
       <div class="sub" style="word-break:normal">Levels: ${keyLv}</div>
       <div class="sub">Updated ${new Date(optAt || Date.now()).toLocaleTimeString()} · refreshes every 30 s${optErr ? ` · <span class="neg">${esc(optErr)}</span>` : ''}</div>`;
   }
@@ -986,7 +1095,7 @@
     if (!ui) return;
     const el = ui.body.querySelector('.price');
     if (el) el.textContent = fmt(lastPrice);
-    if (overlay && lastPrice != null) overlay.setPrice(lastPrice);
+    updateChart();
     checkApproach();
     renderPaper();
   }
@@ -994,6 +1103,9 @@
   function render() {
     if (!ui) return;
     const b = ui.body;
+    const wantChart = !!site && chartCfg().on && !picking;
+    ui.tools.hidden = !!picking;
+    if (ui.cw.hidden === wantChart || (wantChart && !chart)) layoutChart();
     if (picking) {
       b.innerHTML = `<p>${PICK[picking.target].hint}</p>
         <p class="sub">Press Esc to cancel. Nothing on the page is clicked while picking.</p>
@@ -1019,17 +1131,17 @@
     b.innerHTML = `
       <div class="sub">${esc(site.label)}</div>
       <div class="sub">Dashboard: ${
-        backend.ok === null ? 'connecting…' : backend.ok ? '<span class="pos">● synced</span>' : '<span class="neg">● offline</span> (start the backend to keep history)'
+        backend.ok === null ? 'connecting…' : backend.ok ? '<span class="pos">● synced</span>' : authNeeded ? '<span class="neg">● sign in needed</span>: sign in further down this panel' : '<span class="neg">● offline</span> (start the backend to keep history)'
       }</div>
       <div class="price">${fmt(lastPrice)}</div>
       ${approachHtml()}
       <div class="paperbox">${paperHtml()}</div>
       ${statusMsg ? `<div class="warn">${esc(statusMsg)}</div>` : ''}
       ${notice ? `<div class="warn">${esc(notice)}</div>` : ''}
-      ${indiaSym ? indiaHtml() + `<details class="quick"><summary>Generic chart plan (crypto / forex engine)</summary>${planHtml()}</details>` : planHtml()}
+      ${indiaSym ? indiaHtml() + `<div class="quick"><div class="sec-h">Generic chart plan (crypto / forex engine)</div>${planHtml()}</div>` : planHtml()}
       ${indiaSym ? '' : `<div class="chips"><button class="chip" data-a="imode" data-m="${detectGuess()}">India options mode</button></div>`}
-      <details class="quick"><summary>Indicator snapshot: <b style="color:${color}">${r.action === 'WAIT' ? 'collecting' : esc(r.action)}</b>
-        <span class="sub">(${candleLbl}, changes every candle; not a trade signal)</span></summary>
+      <div class="quick"><div class="sec-h">Indicator snapshot: <b style="color:${color}">${r.action === 'WAIT' ? 'collecting' : esc(r.action)}</b>
+        <span class="sub">(${candleLbl}, changes every candle; not a trade signal)</span></div>
       <div class="sc">score ${r.score > 0 ? '+' : ''}${r.score} · ${candleLbl} candles · ${r.have} collected</div>
       ${
         !r.ready
@@ -1045,13 +1157,13 @@
         <tr><td>MACD hist</td><td>${fmt(I.macdHist)}</td></tr>
         <tr><td>Bollinger</td><td>${fmt(I.bbLower)} – ${fmt(I.bbUpper)}</td></tr>
         <tr><td>ATR 14</td><td>${fmt(I.atr)}</td></tr>
-      </table></details>
+      </table></div>
       <div class="btns">
         <button data-a="pick">Re-pick price</button>
         <button data-a="pickvol">${site.volSelector ? 'Re-pick' : 'Add'} volume</button>
         <button data-a="pickbook">${site.bidsSelector ? 'Re-pick' : 'Add'} order book</button>
       </div>
-      ${overlayBtns()}
+      ${chartBtn()}
       <div class="btns">
         <button data-a="reset">Clear history</button>
         <button data-a="forget">Stop watching</button>
@@ -1104,9 +1216,9 @@
       await loadData();
       showPanel();
       startWatching();
-      if (site.overlay && site.overlay.cal) ensureOverlay();
     }
     tickIndia(true);
     setInterval(() => tickIndia(false), 5000);   // re-detects the index (the page title changes with the symbol)
+    setInterval(() => chartTick(false), 5000);   // fresh closed bars every 30 s
   })();
 })();

@@ -3,6 +3,14 @@ const DEFAULTS = {
   backendUrl: 'http://localhost:8000', dashboardUrl: 'http://localhost:4300',
 };
 const $ = (id) => document.getElementById(id);
+// Shown inside the on-page panel (an iframe): no page-status card (the panel has it), and the panel sizes the frame to fit.
+const EMBED = new URLSearchParams(location.search).has('embed');
+if (EMBED) {
+  document.body.classList.add('embed');
+  const post = () => parent.postMessage({ tsaPopupH: document.documentElement.scrollHeight }, '*');
+  new ResizeObserver(post).observe(document.body);
+  post();
+}
 const NUM = ['candleSec', 'emaFast', 'emaSlow', 'rsiPeriod', 'rsiLow', 'rsiHigh'];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmt = (x) => (x == null || !Number.isFinite(Number(x)) ? '–' : Number(x).toLocaleString(undefined, { maximumFractionDigits: Math.abs(x) < 10 ? 5 : 2 }));

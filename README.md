@@ -65,7 +65,7 @@ Open http://localhost:4300
 
 **3. Extension**
 1. `chrome://extensions` → **Developer mode** → **Load unpacked** → select `extension/`.
-2. Open your trading page and reload it. In the extension popup, check that the backend URL is `http://localhost:8000` and the dashboard URL is `http://localhost:4300`.
+2. Open your trading page and reload it. In the panel's **Settings** (click the extension icon to open the panel), check that the backend URL is `http://localhost:8000` and the dashboard URL is `http://localhost:4300`.
 3. In the panel: **Pick price** → click the live price. Optional: **Add volume** (click the volume figure, cumulative
    or per-bar), and **Add order book** (click the bids list, then the asks list).
 4. The panel leads with the **trade plan**: verdict, entry, stop-loss, target (TP1/TP2) and the **position size** from
@@ -98,7 +98,7 @@ With `TSA_PASSWORD` empty the app stays open, as before. Keep `.env` private: it
 - **Password:** compared in constant time on the server.
 - **Sessions:** JWTs (HS256) with `sub`, `iat`, `nbf`, `exp`, `jti`, `iss` and `aud` claims; only HS256 is accepted. They last `TSA_SESSION_DAYS` (default 7). The signing key mixes `TSA_JWT_SECRET` with the password, so a new password signs every device out. **Sign out** revokes that token.
 - **Dashboard:** the token is an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that page scripts can't read. Every page goes to `/login` until you sign in, and an expired session sends you back there.
-- **Extension:** the popup shows a **Sign in** card when the backend asks for it. Its token is kept in `chrome.storage.local` for that backend URL only and sent as `Authorization: Bearer`.
+- **Extension:** the panel shows a **Sign in** card when the backend asks for it. Its token is kept in `chrome.storage.local` for that backend URL only and sent as `Authorization: Bearer`.
 - **API:** every `/api` call except `/api/health` and `/api/auth/*` returns 401 without a session; `/docs` and `/openapi.json` are switched off.
 - **Lockout:** after 8 wrong attempts in 15 minutes, sign-in is blocked for 5 minutes.
 - **Headers:** every response also sends `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
@@ -371,21 +371,24 @@ instrument and emotion. It lists every rule break (broke plan, engine said NO TR
 traded around a high-impact release, traded while tilted, logged mistakes), compares clean trades with rule-breaking
 ones, and names the one thing to fix next week.
 
-## Paper trade terminal (extension popup)
+## The panel: everything in one place
 
-Click the extension icon. Nothing here places an order, and paper trades never change your balance.
+Clicking the extension icon opens or hides the panel on the page; there is no separate popup. Everything is shown open
+in it (no collapsed sections): the chart with zones, the plan and **Why this call**, the indicator snapshot, then sign-in,
+account, trade terminal, open trades, your paper results and settings. Sign-in, account, terminal and settings sit in an
+extension page embedded in the panel, so what you type there (the password especially) can't be read by the trading
+site's scripts. Nothing here places an order, and paper trades never change your balance.
 
 1. **Account**: enter your balance, currency, risk % per trade and minimum R:R (at least 1:3; the default is 3). The
    engine then only issues setups whose final target pays at least that much **after fees and spread**. The nearer
    TP1 is used only if it clears the minimum by itself; otherwise the target is the first external liquidity pool
    (15m range extreme, 4h highs/lows, previous day/week high/low, or a chart pattern's measured move) that does.
-2. **This page**: the setup on the open chart, with the **safe size** for your account: units / lots, the money at
-   risk, and the widest stop your smallest tradable size allows. If the plan's stop is wider than that, the popup says
-   the trade does not fit your account.
+2. **This page**: the setup on the open chart (top of the panel), with the **safe size** for your account: units / lots,
+   the money at risk, and the widest stop your smallest tradable size allows. If the plan's stop is wider than that, the
+   panel says the trade does not fit your account.
 3. **Trade terminal**: BUY/SELL, entry, lots (or units), stop and target. *Use engine setup* fills in the plan. The
    form shows the trade's R:R against your minimum and its risk as a % of your balance before you start it.
-4. **Open trades**: live P&L in money and R from the page's live price, and an **Exit** button. The popup closes when
-   you click the page, so the same trades, P&L, stop→target bar and Exit button are also on the on-page panel.
+4. **Open trades**: live P&L in money and R from the page's live price, a stop→target bar and an **Exit** button.
    Trades close automatically when a candle reaches the stop or target. If one candle touches both, the stop is
    assumed.
 5. **Journal and learning**: each trade stores the engine's verdict, score, checks and chart patterns at the moment you
@@ -412,30 +415,25 @@ other way blocks the trade.
 | Kill zones and **Silver Bullet** hours (03–04, 10–11, 14–15 NY) | Kill zone check |
 | NY midnight open, **Power of 3 / Judas swing** | Midnight open and PO3 checks |
 | **SMT divergence** (BTC↔ETH, gold↔silver, EUR/USD↔GBP/USD, NIFTY↔BANKNIFTY) | SMT check, when the partner market is also loaded as an instrument |
-| **NDOG / NWOG** opening gaps | Targets (gap CE and far edge) and chart overlay |
+| **NDOG / NWOG** opening gaps | Targets (gap CE and far edge) and the panel chart |
 | **Quasimodo (QM)** reversal | Chart patterns (with double tops, H&S, triangles, flags, breakouts) |
 
 An opposite-side order block, breaker, unicorn, BPR or inverse FVG sitting between entry and TP1 adds a warning to
 take partials before it. Every check has a weight that the adaptive layer tunes from graded live and paper trades.
 
-### Zones on the trading site's chart
+### Chart with zones (in the panel)
 
-The panel's **Draw zones on chart** button draws the 15m order blocks, FVGs, breakers, inverse FVGs, BPRs, unicorns,
-opening gaps, liquidity lines (BSL/SSL, EQH/EQL), key levels and the plan's entry, stop, TP1 and TP2 over the site's
-own chart. The site's chart is a canvas the extension cannot read, so calibrate it once per site:
+The panel opens with its own chart of the instrument: candles, the order blocks, FVGs, breakers, inverse FVGs, BPRs,
+unicorns and opening gaps (each drawn from the candle it formed on), liquidity lines (BSL/SSL, EQH/EQL), key levels,
+the plan's entry, stop, TP1 and TP2, and the live price. It draws its own price scale, so there is nothing to
+calibrate and nothing drifts when the site's chart zooms or scrolls. Candles come from the backend (closed bars) plus
+the page's live price for the forming bar; without the backend it fills from the page's own candles.
 
-1. Drag a box over the chart's plot area (candles only, not the axes).
-2. Click a price level near the top and type its price, then one near the bottom.
-
-The box follows the chart when the page resizes. A white line marks the live price: if it is off the chart's price
-(the chart auto-scaled or you zoomed), press **Re-align** and click the live price, or **Re-calibrate**. Zones span
-the full width because the time axis can't be read; the nearest 10 zones are shown, labelled by kind and timeframe.
-
-- **Layers**: chips under the overlay buttons switch OB, FVG, Breaker, IFVG, BPR, Unicorn, Gaps, Liquidity, Levels and
-  Trade on or off (saved per site).
-- **Tooltips**: hover a zone's ⓘ label for what it is, its range and 50% CE, distance from price, when it formed or
-  flipped, and how often it has been tested. Only the labels take the mouse; the rest of the overlay lets clicks
-  through to the chart.
+- **Timeframe**: Auto (the timeframe the zones were found on; 5m in India mode), 1m, 5m, 15m, 1h, 4h.
+- **Mouse**: wheel = zoom, drag = scroll back, double-click = back to the latest bars. Hover for the candle's OHLC and,
+  over a zone, what it is, its range and 50% CE and how often it has been tested.
+- **Layers**: OB, FVG, Breaker, IFVG, BPR, Unicorn, Gaps, Liquidity, Levels, OI walls and Trade (saved per site).
+- **⤢** makes the panel wide with a bigger chart; **×** hides the chart (**Show chart with zones** brings it back).
 - **The plan's level** is outlined: ◎ = the zone the plan is waiting for price to reach, ✓ = the zone it is working from.
 
 **Why this call** (on-page panel): the exact reasons behind the verdict on screen.
@@ -562,8 +560,8 @@ as do Kite and Upstox) the panel detects the index from the site label, page tit
     highlighted, and the hedged spreads to sell.
   * Index bias and OI-flow state, WALLED with the two walls when price is boxed.
   * "Why": every bias check with its vote and weight, then the option checklist.
-  * Key levels. With **Draw zones on chart** on, PDH / PDL / PDC, CPR, the opening range, the futures VWAP, the call /
-    put walls (layer "OI walls") and the index plan's entry / stop / targets are drawn on the site's chart. If the
+  * Key levels. PDH / PDL / PDC, CPR, the opening range, the futures VWAP, the call / put walls (layer "OI walls")
+    and the index plan's entry / stop / targets are drawn on the panel chart (5m by default). If the
     page shows the futures (e.g. TradingView `NIFTY1!`) instead of the index, the levels are shifted by the basis.
   * Chips to force an index or turn India mode off for the site. It refreshes every 30 s and notifies once when a new
     TRADE or SELL (walled) call appears. The generic crypto / forex plan is still there, collapsed, below.

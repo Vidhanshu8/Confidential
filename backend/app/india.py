@@ -23,6 +23,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
+from .indiasetup import entry_setup
 from .indicators import atr_series, ema_series
 from .mtf import resample
 from .options import IST
@@ -235,8 +236,10 @@ def index_plan(direction: str, spot: float, atr5: float, levels: list[dict], swi
 # ---------------------------------------------------------------- the read
 def analyze(symbol: str, idx: list[dict], now_ms: int, fut: Optional[list[dict]] = None,
             vix: Optional[list[dict]] = None, partner: Optional[tuple[str, list[dict]]] = None,
-            flow: Optional[dict] = None) -> dict:
-    """idx / fut / vix / partner candles are 1m. flow: oichain.flow() for this symbol's nearest expiry."""
+            flow: Optional[dict] = None, entry_style: str = "market") -> dict:
+    """idx / fut / vix / partner candles are 1m. flow: oichain.flow() for this symbol's nearest expiry.
+    entry_style: "market" (enter at the current price whenever the read has a direction) or "range" (inside a range,
+    only on a sweep-and-reclaim or a breakout-and-retest: indiasetup.py). The read reports the range either way."""
     sym = symbol.upper()
     # Regular session only: after 15:30 NSE runs its closing-price window and the candles then show the official
     # close (a 30-minute average), not trading. Mixing the two gives two different "last prices".
@@ -348,6 +351,21 @@ def analyze(symbol: str, idx: list[dict], now_ms: int, fut: Optional[list[dict]]
         sw = (swings5.get("swingLows") if long_ else swings5.get("swingHighs")) or []
         plan = index_plan("LONG" if long_ else "SHORT", spot, atr5, levels, sw[-1]["price"] if sw else None)
 
+    market_plan = plan and {**plan, "kind": "market", "structure": None, "triggerT": None}
+    b5_today = _closed(today, 300, now_ms)
+    m1_today = [c for c in today if c["t"] + 60_000 <= now_ms]
+    # rotation=False: for index options a slow grind is as bad as a range (theta eats the premium while it crawls).
+    setup = entry_setup(plan and plan["direction"], b5_today, m1_today, atr5, levels, now_ms, rotation=False)
+    ranging = setup["stage"] != "trend"
+    plan = market_plan
+    if entry_style == "range" and ranging:
+        plan = setup["plan"]            # None until a sweep or breakout setup is ready
+    elif ranging and market_plan and setup.get("range"):
+        r = setup["range"]
+        gates.append(f"Ranging {r['lo']:,.1f}–{r['hi']:,.1f}: a market entry here is exposed to the sweep of the "
+                     f"{'low' if market_plan['direction'] == 'LONG' else 'high'} before the move. The range entry style "
+                     "(Account & Risk) waits for the sweep or a breakout retest.")
+
     pro = [c for c in checks if c["vote"] and (c["vote"] > 0) == (score > 0) and score != 0]
     con = [c for c in checks if c["vote"] and (c["vote"] > 0) != (score > 0) and score != 0]
     if regime == "walled":
@@ -357,14 +375,18 @@ def analyze(symbol: str, idx: list[dict], now_ms: int, fut: Optional[list[dict]]
     else:
         head = (f"{sym} {bias} (score {score:+d}): " + "; ".join(c["label"] for c in pro[:4])
                 + (f". Against: {', '.join(c['label'] for c in con[:3])}" if con else ""))
-    if gates:
+    if entry_style == "range" and ranging and bias != "NEUTRAL" and regime != "walled":
+        head = f"{sym} {bias} (score {score:+d}). " + setup["note"]
+    if gates and not gates[0].startswith("Ranging"):
         head = gates[0] + " " + head
 
     return {
         "ok": True, "symbol": sym, "t": today[-1]["t"], "live": live, "spot": spot, "bias": bias, "score": score,
         "coverage": coverage, "regime": regime, "walled": walled or None, "headline": head, "gates": gates,
         "blocked": any(g.startswith(("Before 9:30", "After 15:15", "After 14:45", "Market closed")) for g in gates),
-        "checks": checks, "levels": levels, "plan": plan, "atr5": atr5,
+        "checks": checks, "levels": levels, "plan": plan, "atr5": atr5, "entryStyle": entry_style,
+        "entrySetup": {k: setup[k] for k in ("stage", "note", "range")} | {"plan": setup["plan"]},
+        "marketPlan": market_plan,
         "day": {"prev": pd, "cpr": cp, "openingRange": orr, "vwap": vw, "vwapIndex": vw and vw - basis,
                 "basis": basis, "futBuildUp": build, "vix": vix_now,
                 "gap": (today[0]["o"] - pd["c"]) if pd else None},

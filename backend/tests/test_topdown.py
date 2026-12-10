@@ -42,6 +42,16 @@ def test_collecting_data_then_valid_plans_only_when_every_stage_passes():
             assert (p["entry"] - p["stop"]) * d > 0 and (p["target"] - p["entry"]) * d > 0
             inv = p["exitRules"]["invalidation"]
             assert inv is None or (p["entry"] - inv) * d > 0 > (p["stop"] - inv) * d
+        if p["stage"] == "ready":
+            sv = p["stopVariants"]
+            st = sv["structure"]
+            assert st["exitRules"]["closeLevel"] == p["exitRules"]["structure"] and st["risk"] > 0
+            if "swing" in sv:   # the tight stop is tighter than the 15m one (same money = bigger size)
+                assert 0 < sv["swing"]["risk"] < st["risk"]
+            if "limit" in sv:   # a limit sits between market and the stop: a better price, the 15m stop
+                lim, d = sv["limit"], 1 if p["direction"] == "LONG" else -1
+                assert (p["entry"] - lim["entry"]) * d > 0 and 0 < lim["risk"] < st["risk"]
+                assert lim["exitRules"]["limit"] == lim["entry"]
         elif p["stage"] in ("levels", "confirm", "entry"):
             # waiting on a lower timeframe: never actionable, never has a stop to lose to
             assert p["verdict"] == "WAIT" and p["stop"] is None
@@ -121,18 +131,109 @@ def test_forward_shadow_trade_takes_the_early_exit():
     assert iid
 
 
-def test_wide_stop_comparison_track_opens_alongside():
-    iid = db.upsert_instrument("td-wide", "TDW", "test", None, 60)
+def _styles(t):
+    rules = {"atrEntry": 0.2, "entrySec": 60, "confirmSec": 300, "structure": 97.5}
+    close = {**rules, "closeLevel": 97.5, "closeSec": 300}
+    return {"verdict": "TAKE", "direction": "LONG", "score": 80, "tp1": 104.0, "tp2": 106.0, "target": 106.0,
+            "stopVariants": {
+                "swing": {"entry": 100.0, "stop": 99.0, "exitRules": {**rules, "invalidation": None}},
+                "structure": {"entry": 100.0, "stop": 97.0, "exitRules": close},
+                "limit": {"entry": 99.0, "stop": 97.0, "exitRules": {**close, "limit": 99.0, "fillCandles": 30}}}}
+
+
+def _flat(n, t0=0):
+    return [{"t": t0 + i * MIN, "o": 100, "h": 100.2, "l": 99.8, "c": 100.0} for i in range(n)]
+
+
+def test_stop_style_tracks_open_together_on_the_same_setup():
+    iid = db.upsert_instrument("td-styles", "TDS", "test", None, 60)
     db.fwd_clear(iid)
-    now = 50 * MIN
-    cs = [{"t": i * MIN, "o": 100, "h": 100.2, "l": 99.8, "c": 100.0} for i in range(50)]
+    cs = _flat(50)
     plan = {**_setup_plan(cs[-1]["t"]), "checks": [], "blockers": []}
-    wide = {**plan, "stop": 96.0, "stopPlan": {"mode": "structure"}}
-    out = forward.step({"id": iid, "candle_sec": 60}, cs, now, lambda b: {**plan, "stopPlan": {"mode": "swing"}}, 0.0,
-                       True, wide=wide, wide_exits="managed")
-    rows = db.fwd_trades(iid)
-    assert {r["variant"] for r in rows} >= {forward.WIDE, "0.3|managed"}
-    assert next(r for r in rows if r["variant"] == forward.WIDE)["stop"] == 96.0 and out["opened"] >= 2
+    out = forward.step({"id": iid, "candle_sec": 60}, cs, 50 * MIN, lambda b: plan, 0.0, True,
+                       styles=_styles(cs[-1]["t"]), style_exits="target")
+    rows = {r["variant"]: r for r in db.fwd_trades(iid)}
+    assert {"stop:swing", "stop:structure", "stop:limit", "0.3|managed"} <= set(rows) and out["opened"] >= 3
+    assert rows["stop:structure"]["stop"] == 97.0 and rows["stop:limit"]["ref_price"] == 99.0
+    # while any style is in a trade, none of them opens again (they stay on the same setups)
+    cs2 = cs + _flat(1, 50 * MIN)
+    forward.step({"id": iid, "candle_sec": 60}, cs2, 51 * MIN, lambda b: plan, 0.0, True, styles=_styles(cs2[-1]["t"]))
+    assert sum(1 for r in db.fwd_trades(iid) if r["variant"].startswith("stop:")) == 3
     s = forward.summary(lambda i: "0.3|managed", iid)
-    assert s["stopCompare"]["wide"]["open"] == 1 and s["stopCompare"]["swing"]["open"] == 1
+    assert s["stopStyles"]["limit"]["open"] == 1 and all(not v.startswith("stop:") for v in s["variants"])
     db.fwd_clear(iid)
+
+
+def _tr(**kw):
+    base = {"direction": "LONG", "plan_t": 0, "entry": None, "entry_t": None, "status": "pending", "exits": "target",
+            "stop": 97.0, "tp1": 104.0, "tp2": 106.0, "target": 106.0, "fee_pct": 0.0}
+    return {**base, **kw}
+
+
+def test_limit_entry_fills_on_the_pullback_or_goes_unfilled():
+    rules = json.dumps({"limit": 99.0, "fillCandles": 5, "structure": 97.5, "closeLevel": 97.5, "closeSec": 300,
+                        "entrySec": 60, "confirmSec": 300, "atrEntry": 5.0})
+    cs = [{"t": MIN, "o": 100, "h": 100.5, "l": 99.5, "c": 100}, {"t": 2 * MIN, "o": 100, "h": 100, "l": 98.8, "c": 99.2}]
+    up = forward.grade(_tr(exit_rules=rules), cs, 3 * MIN)
+    assert up["status"] == "open" and up["entry"] == 99.0 and up["entry_t"] == 2 * MIN
+    ran = [{"t": MIN, "o": 100, "h": 107, "l": 99.5, "c": 106.5}]
+    assert forward.grade(_tr(exit_rules=rules), ran, 2 * MIN)["status"] == "unfilled"
+    waited = [{"t": i * MIN, "o": 100, "h": 100.5, "l": 99.5, "c": 100} for i in range(1, 8)]
+    assert forward.grade(_tr(exit_rules=rules), waited, 8 * MIN)["status"] == "unfilled"
+    assert forward.grade(_tr(exit_rules=rules), waited[:3], 4 * MIN) is None      # still waiting for the pullback
+
+
+def test_structure_stop_exits_on_a_5m_close_not_a_wick():
+    rules = {"closeLevel": 97.5, "closeSec": 300, "entrySec": 60, "atrEntry": 5.0}
+    wick = [{"t": 5 * MIN + i * MIN, "o": 99, "h": 99.5, "l": 97.2 if i == 1 else 98.5, "c": 99} for i in range(5)]
+    assert early_exit("LONG", rules, wick) is None                   # wicked through 97.5, closed back above: no exit
+    mid = [{**c, "c": 97.0} if i == 2 else c for i, c in enumerate(wick)]
+    assert early_exit("LONG", rules, mid) is None                    # a 1m close below, but not the 5m close
+    shut = [{**c, "c": 97.0} if i == 4 else c for i, c in enumerate(wick)]
+    ex = early_exit("LONG", rules, shut)
+    assert ex and ex["t"] == 9 * MIN and "5m candle closed below" in ex["reason"]
+
+
+def test_hunt_detects_stopped_then_target():
+    rules = json.dumps({"structure": 97.5, "confirmSec": 300, "entrySec": 60})
+    tr = _tr(status="loss", closed_t=10 * MIN, stop=99.0, exit_rules=rules)
+    went = [{"t": (11 + i) * MIN, "o": 99, "h": 100 + i, "l": 98.5, "c": 99.5 + i} for i in range(6)]
+    assert forward.hunt(tr, went, 20 * MIN) == 1
+    broke = [{"t": (11 + i) * MIN, "o": 99, "h": 99.2, "l": 97, "c": 97.2} for i in range(5)] + went
+    assert forward.hunt(tr, broke, 40 * MIN) == 0                    # a 5m close below the 15m extreme first: real loss
+    quiet = [{"t": (11 + i) * MIN, "o": 99, "h": 99.5, "l": 98.5, "c": 99} for i in range(5)]
+    assert forward.hunt(tr, quiet, 16 * MIN) is None                 # still watching
+    assert forward.hunt(tr, quiet, 10 * MIN + forward.HUNT_CANDLES * 300_000) == 0
+
+
+def test_hunted_trades_are_counted_in_the_summary():
+    iid = db.upsert_instrument("td-hunt", "TDH", "test", None, 60)
+    db.fwd_clear(iid)
+    rules = {"structure": 97.5, "confirmSec": 300, "entrySec": 60, "invalidation": None, "atrEntry": 0.2}
+    db.fwd_add({"instrument_id": iid, "variant": "stop:swing", "buffer": 0.3, "exits": "target", "plan_t": 0,
+                "issued_at": 0, "direction": "LONG", "verdict": "TAKE", "score": 80, "ref_price": 100.0, "stop": 99.0,
+                "tp1": 104.0, "tp2": 106.0, "target": 106.0, "fee_pct": 0.0, "exit_rules": rules})
+    cs = [{"t": MIN, "o": 100, "h": 100.2, "l": 98.9, "c": 99.0}]                      # stopped out at once
+    cs += [{"t": (2 + i) * MIN, "o": 99, "h": 100 + i, "l": 98.8, "c": 99.5 + i} for i in range(6)]   # then TP1
+    forward.step({"id": iid, "candle_sec": 60}, cs, 8 * MIN, lambda b: {"verdict": "WAIT"}, 0.0, False)
+    forward.step({"id": iid, "candle_sec": 60}, cs, 8 * MIN, lambda b: {"verdict": "WAIT"}, 0.0, False)
+    s = forward.summary(lambda i: "0.3|managed", iid)["stopStyles"]["swing"]
+    assert s["losses"] == 1 and s["hunted"] == 1 and s["huntedPct"] == 100
+    db.fwd_clear(iid)
+
+
+def test_panel_says_stopped_but_still_valid_then_hunted():
+    iid = 990077
+    stability.clear(iid)
+    plan = {**_setup_plan(10 * MIN), "exitRules": {"invalidation": None, "atrEntry": 0.2, "entrySec": 60,
+                                                    "confirmSec": 300, "structure": 97.5}}
+    cs = _flat(11)
+    assert stability.apply(iid, plan, cs, 60, 1, True, 11 * MIN)["lock"]["status"] == "new"
+    cs += [{"t": 11 * MIN, "o": 100, "h": 100, "l": 97.8, "c": 99.0}]                 # wick through the 98 stop
+    wait = {**_setup_plan(11 * MIN, verdict="WAIT"), "direction": None}
+    out = stability.apply(iid, wait, cs, 60, 1, True, 12 * MIN)
+    assert out["lock"]["status"] == "stopped-valid" and "still valid" in out["headline"]
+    cs += [{"t": (12 + i) * MIN, "o": 99, "h": 100 + i, "l": 98.8, "c": 99.5 + i} for i in range(6)]
+    out = stability.apply(iid, {**wait, "t": 17 * MIN}, cs, 60, 1, True, 18 * MIN)
+    assert out["lock"]["status"] == "hunted" and "Stop hunt" in out["headline"]
+    stability.clear(iid)

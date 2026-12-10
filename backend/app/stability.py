@@ -14,6 +14,8 @@ liquid instrument it wobbles all the time. Traders can't act on that. Two rules 
    Top-down engine (topdown.py): the 5m break is the confirmation, so a setup locks on its first TAKE/CONSIDER, and
    the 1m exit rules (close through the entry swing, a crash candle against you) end it before the stop; the opposite
    CHoCH that ends it is read on the 5m confirmation timeframe and staleness is counted in 5m candles.
+   After a stop-out the 15m idea may still be alive (the 1m stop was hunted): until a 5m candle closes beyond the 15m
+   extreme, the panel says so ("stopped-valid"), and if price then reaches TP1 it says it was a stop hunt ("hunted").
    A score dip, a check flipping, or the latest candle alone disagreeing does NOT end it; the panel shows the fresh
    read next to the locked setup so nothing is hidden.
 
@@ -28,7 +30,7 @@ from typing import Optional
 
 from . import db
 from .plan import evaluate_outcome
-from .topdown import early_exit
+from .topdown import closed_beyond, early_exit
 
 MAX_AGE = 20
 ACTIONABLE = ("TAKE", "CONSIDER")
@@ -90,11 +92,45 @@ def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Opt
     return None
 
 
+def _after_stop(last: dict, candles: list[dict], now_ms: int) -> Optional[dict]:
+    """After a stop-out: is the 15m setup still valid (no confirm-TF close beyond its extreme yet), or did price go on
+    to TP1 without you (a stop hunt)? None once neither applies any more (the panel moves on)."""
+    d = 1 if last["direction"] == "LONG" else -1
+    csec, esec = int(last["confirmSec"]), int(last["entrySec"])
+    after = [c for c in candles if c["t"] > last["stoppedT"]]
+    broke = closed_beyond(last["direction"], last["structure"], after, esec, csec, now_ms)
+    hit = next((c for c in after if (broke is None or c["t"] < broke["t"])
+                and ((c["h"] >= last["tp1"]) if d > 0 else (c["l"] <= last["tp1"]))), None)
+    side, word = last["direction"], "below" if d > 0 else "above"
+    if hit is not None:
+        if now_ms - hit["t"] > 3 * csec * 1000:
+            return None
+        return {"status": "hunted", "direction": side, "structure": last["structure"],
+                "reason": f"Stop hunt: after stopping the {side} out at {last['stop']:.6g}, price went on to TP1 "
+                          f"{last['tp1']:.6g}. The live test counts these to decide whether a wider stop pays."}
+    if broke is not None:
+        return None
+    end = last["stoppedT"] + MAX_AGE * csec * 1000
+    if now_ms >= end:
+        return None
+    left = max(1, (end - now_ms) // (csec * 1000))
+    return {"status": "stopped-valid", "direction": side, "structure": last["structure"], "until": end,
+            "reason": f"Stopped out of the {side} at {last['stop']:.6g}, but the 15m setup is still valid: no "
+                      f"{_tf(csec)} candle has closed {word} {last['structure']:.6g} (the 15m extreme), so that stop "
+                      f"was only a wick. Don't re-enter blindly or average down: take it again only on a NEW "
+                      f"{_tf(esec)} trigger with fresh size (up to {left} more {_tf(csec)} candles)."}
+
+
+def _tf(sec: int) -> str:
+    return f"{sec // 3600}h" if sec >= 3600 and sec % 3600 == 0 else f"{sec // 60}m"
+
+
 def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, commit: bool, now_ms: int) -> dict:
     """Overlay the stable view on a freshly built plan. Returns a new dict; `p` is not modified."""
     out = copy.deepcopy(p)
     fresh = {k: p.get(k) for k in LEVELS}
     fresh["headline"] = p.get("headline")
+    fresh["rawVerdict"] = p.get("rawVerdict", p.get("verdict"))
     out["fresh"] = fresh
     t = p.get("t")
     if t is None:
@@ -128,6 +164,12 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
                 return out
             st["setup"] = None
             st["last"] = {"status": end[0], "reason": end[1], "t": t, "direction": setup["direction"]}
+            xr = setup.get("exitRules") or {}
+            if end[0] == "stopped" and xr.get("structure") is not None:
+                # Remember the 15m idea: a stop-out under the 1m swing doesn't kill it (see _after_stop).
+                st["last"].update(structure=xr["structure"], confirmSec=xr.get("confirmSec") or plan_sec,
+                                  entrySec=xr.get("entrySec") or plan_sec, stop=setup["stop"],
+                                  tp1=setup.get("tp1") or setup["target"], stoppedT=t)
         pend = st.get("pending")
         if p.get("engine") == "topdown":
             confirm = 1  # the 5m break after the 15m level IS the confirmation; the 1m trigger is the entry
@@ -158,7 +200,12 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
             if pend and pend["t"] < t:
                 st["pending"] = None
             last = st.get("last")
-            if last and t - last["t"] <= 3 * plan_sec * 1000:
+            after = _after_stop(last, candles, now_ms) if last and last.get("structure") is not None else None
+            if after:
+                out["lock"] = after
+                out["headline"] = ("Stopped out, but the 15m setup is still valid. " if after["status"] == "stopped-valid"
+                                   else "Stop hunt: price reached TP1 after the stop. ") + (out.get("headline") or "")
+            elif last and t - last["t"] <= 3 * plan_sec * 1000:
                 out["lock"] = {"status": last["status"], "reason": last["reason"], "direction": last["direction"]}
                 if last["status"] in ("exit", "invalidated"):
                     out["headline"] = (f"EXIT the {last['direction']} position: {last['reason']}. "

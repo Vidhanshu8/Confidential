@@ -133,7 +133,7 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
             <tbody>
               @for (t of r.active; track t.id) {
                 <tr><td>{{ t.label }}</td><td>{{ name(t.variant) }}</td><td [class.pos]="t.direction === 'LONG'" [class.neg]="t.direction === 'SHORT'">{{ t.direction }}</td>
-                  <td>{{ timeAgo(t.issued_at) }}</td><td class="num">{{ t.entry != null ? fmtNum(t.entry) : 'next open' }}</td><td class="num">{{ fmtNum(t.stop) }}</td>
+                  <td>{{ timeAgo(t.issued_at) }}</td><td class="num">{{ t.entry != null ? fmtNum(t.entry) : t.variant === 'stop:limit' ? 'limit ' + fmtNum(t.ref_price) : 'next open' }}</td><td class="num">{{ fmtNum(t.stop) }}</td>
                   <td class="num">{{ fmtNum(t.exits === 'managed' ? t.tp1 : t.target) }}{{ t.exits === 'managed' ? ' / ' + fmtNum(t.tp2) : '' }}</td><td>{{ t.status }}</td></tr>
               }
             </tbody>
@@ -141,23 +141,33 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
         </div>
       }
 
-      @if (r.stopCompare; as sc) {
+      @if (r.stopStyles; as ss) {
         <div class="card">
-          <h2>Stop placement: 1m swing vs 15m extreme</h2>
-          <p class="muted small">Top-down setups are shadow-traded twice: with the stop under the 1m pullback swing (your settings) and with
-            the wide stop beyond the 15m tap/sweep extreme. The tight stop gets hit more often but risks less per trade; only live results
-            decide which earns more. Judge it after {{ r.minTrades }}+ closed trades each.</p>
+          <h2>Stop hunts: which stop survives them</h2>
+          <p class="muted small">Every top-down setup is shadow-traded three ways at the same moment.
+            <b>1m swing</b>: the tight stop the panel shows now; a wick through it is a loss.
+            <b>15m extreme</b>: the stop beyond the 15m tap/sweep extreme, cut early only when a 5m candle <i>closes</i> beyond it
+            (same money risk, so a smaller position). <b>Limit + 15m</b>: the same, entered on a limit in the 5m FVG/OB instead of at market.
+            <b>Hunted</b> = of the losing trades, how many saw price go on to TP1 before a 5m close broke the 15m extreme: stopped out of a
+            setup that then worked. Judge it after {{ r.minTrades }}+ closed trades each.</p>
           <table class="tbl">
-            <thead><tr><th>Stop</th><th class="num">Closed</th><th class="num">Open</th><th class="num">Win rate</th><th class="num">Avg R (net)</th><th class="num">Total R</th><th class="num">Max DD (R)</th></tr></thead>
+            <thead><tr><th>Stop style</th><th class="num">Closed</th><th class="num">Open</th><th class="num">Win rate</th><th class="num">Avg R (net)</th>
+              <th class="num">Total R</th><th class="num">Max DD (R)</th><th class="num">Hunted</th><th class="num">Fill rate</th></tr></thead>
             <tbody>
-              @for (row of [['1m swing (in use)', sc.swing], ['15m extreme (wide)', sc.wide]]; track $index) {
+              @for (row of styleRows(ss); track row[0]) {
                 @let s = $any(row[1]);
                 <tr><td>{{ row[0] }}</td><td class="num">{{ s.closed }}</td><td class="num">{{ s.open }}</td><td class="num">{{ pct(s.winRatePct) }}</td>
                   <td class="num" [class.pos]="(s.avgR ?? 0) > 0" [class.neg]="(s.avgR ?? 0) < 0">{{ fmtR(s.avgR) }}</td>
-                  <td class="num">{{ fmtR(s.totalR) }}</td><td class="num">{{ s.maxDrawdownR.toFixed(1) }}</td></tr>
+                  <td class="num">{{ fmtR(s.totalR) }}</td><td class="num">{{ s.maxDrawdownR.toFixed(1) }}</td>
+                  <td class="num" [title]="s.hunted + ' of ' + s.huntChecked + ' checked losses'">{{ s.huntChecked ? s.hunted + '/' + s.huntChecked + ' (' + pct(s.huntedPct) + ')' : '–' }}</td>
+                  <td class="num">{{ row[0].startsWith('Limit') ? pct(s.fillRatePct) : '–' }}</td></tr>
               }
             </tbody>
           </table>
+          @if (r.huntedOverall?.huntChecked) {
+            <p class="small">Across all your buffer/exit variants on top-down setups: {{ r.huntedOverall!.hunted }} of {{ r.huntedOverall!.huntChecked }}
+              losses ({{ pct(r.huntedOverall!.huntedPct) }}) were stop hunts.</p>
+          }
         </div>
       }
 
@@ -170,7 +180,7 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
               @for (t of r.recent; track t.id) {
                 <tr><td>{{ t.label }}</td><td>{{ name(t.variant) }}</td><td>{{ t.direction }}</td><td>{{ t.closed_t ? timeAgo(t.closed_t) : '–' }}</td>
                   <td class="num">{{ fmtNum(t.entry) }}</td><td class="num">{{ fmtNum(t.exit) }}</td>
-                  <td [title]="t.exit_reason ?? ''">{{ t.status === 'void' ? 'void (gapped past stop/target)' : t.status }}{{ t.exit_reason ? ' · 1m early exit' : '' }}</td>
+                  <td [title]="t.exit_reason ?? ''">{{ t.status === 'void' ? 'void (gapped past stop/target)' : t.status === 'unfilled' ? 'limit not filled' : t.status }}{{ t.exit_reason && t.status !== 'unfilled' ? ' · early exit' : '' }}{{ t.hunted ? ' · hunted' : '' }}</td>
                   <td class="num" [class.pos]="(t.r_net ?? 0) > 0" [class.neg]="(t.r_net ?? 0) < 0">{{ t.r_net != null ? fmtR(t.r_net) : '–' }}</td></tr>
               }
             </tbody>
@@ -219,7 +229,13 @@ export class LiveTestPage {
     }
   }
 
+  styleRows(ss: Record<string, FwdStats>): [string, FwdStats][] {
+    return ([['1m swing (in use)', ss['swing']], ['15m extreme, close exit', ss['structure']], ['Limit + 15m extreme', ss['limit']]] as [string, FwdStats][])
+      .filter((r) => !!r[1]);
+  }
+
   name(v: string) {
+    if (v.startsWith('stop:')) return { 'stop:swing': 'stop: 1m swing', 'stop:structure': 'stop: 15m extreme', 'stop:limit': 'stop: limit + 15m' }[v] ?? v;
     const [b, ex] = v.split('|');
     return `${b} ATR · ${ex === 'managed' ? 'managed' : 'single target'}`;
   }
@@ -236,7 +252,7 @@ export class LiveTestPage {
     try { await this.api.resetAdapt(); this.ad.set(await this.api.adapt(true)); } catch (e) { this.err.set(errText(e)); }
   }
 
-  pct(x: number | null) { return x == null ? '–' : x.toFixed(0) + '%'; }
+  pct(x: number | null | undefined) { return x == null ? '–' : x.toFixed(0) + '%'; }
 
   async reset(id: number | undefined, label: string) {
     if (!confirm(`Delete the live-test history for ${label}? This cannot be undone.`)) return;

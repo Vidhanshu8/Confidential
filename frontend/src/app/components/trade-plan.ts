@@ -85,6 +85,8 @@ import { Plan } from '../models';
               Ends on stop, target, an opposite CHoCH, an opposite TAKE, or staleness — not on one candle's read.</span>
               @if (p.fresh; as f) { <span class="muted">Latest candle alone: {{ f.verdict }}{{ f.direction ? ' ' + f.direction : '' }} ({{ f.score }})</span> } }
             @case ('exit') { <span class="exit-now">EXIT {{ lk.direction }} NOW: {{ lk.reason }}</span> }
+            @case ('stopped-valid') { <span class="warn-t"><b>Stopped, but still valid.</b> {{ lk.reason }}</span> }
+            @case ('hunted') { <span class="warn-t">{{ lk.reason }}</span> }
             @default { <span class="muted">Last setup ended ({{ lk.status }}): {{ lk.reason }}</span> }
           }
           @if (p.planSec) { <span class="muted">Plan on {{ p.planSec >= 3600 ? p.planSec / 3600 + 'h' : p.planSec / 60 + 'm' }} closed candles</span> }

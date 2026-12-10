@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
 from . import auth, backfill
-from . import adapt, forward, india, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
+from . import adapt, forward, india, indialock, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
@@ -203,6 +203,7 @@ class AccountModel(BaseModel):
     tfConfirm: int = Field(300, ge=60, le=3600)
     tfEntry: int = Field(60, ge=60, le=900)
     topdownStop: Literal["swing", "structure"] = "swing"  # swing: under the 1m pullback; structure: beyond the 15m extreme
+    indiaEntry: Literal["market", "range"] = "market"  # India index options: market entry, or range sweep / breakout retest
     newsGate: bool = True                       # block sizing around high-impact releases
     newsBeforeMin: int = Field(30, ge=0, le=720)
     newsAfterMin: int = Field(15, ge=0, le=720)
@@ -273,7 +274,7 @@ def current_settings() -> Settings:
 NEWS_DEFAULTS = {"newsGate": True, "newsBeforeMin": 30, "newsAfterMin": 15, "forwardTest": True, "exitStyle": "managed",
                  "adaptive": True, "planMinTfSec": 300, "confirmCandles": 2,
                  "engine": "topdown", "tfBias": 14400, "tfLevels": 900, "tfConfirm": 300, "tfEntry": 60,
-                 "topdownStop": "swing"}
+                 "topdownStop": "swing", "indiaEntry": "market"}
 
 
 def get_account() -> dict:
@@ -612,14 +613,15 @@ def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
         # Conditions a trader following any variant would respect: news blackout and a blown-out spread.
         live_ok = not (p.get("news") or {}).get("blackout") and not any(b.startswith("spread is") for b in p["blockers"])
         probe = core_plan(inst, candles, acc)  # hard gates only (no score cut-off, no evidence/headwind overrides)
-        wide = None
-        if acc.get("engine", "topdown") == "topdown":
-            wide = engine_plan(inst, candles, {**acc, "topdownStop": "structure"}, latest_book(inst["id"]), flow, fee,
-                               dict(gopts))
-            wide = {**wide, "verdict": wide.get("rawVerdict", wide["verdict"])}
+        styles = None
+        if p.get("stopVariants"):  # top-down: the fresh setup (not the locked one) traded with each stop style
+            f = p.get("fresh") or p
+            styles = {"stopVariants": p["stopVariants"], "verdict": f.get("rawVerdict", f.get("verdict")),
+                      "direction": f.get("direction"), "score": f.get("score"), "tp1": f.get("tp1"),
+                      "tp2": f.get("tp2"), "target": f.get("target")}
         res = forward.step(inst, candles, now_ms(), plan_for, fee, live_ok, probe=probe,
-                           probe_buffer=gopts["stopBufferAtr"], wide=wide,
-                           wide_exits=adapt.parse(effective_variant(inst["id"], acc))[1])
+                           probe_buffer=gopts["stopBufferAtr"], styles=styles,
+                           style_exits=adapt.parse(effective_variant(inst["id"], acc))[1])
         if res["closed"]:  # new live evidence: learn from it straight away
             adapt.update(current_variant, base_weights())
     except Exception as e:  # the forward test must never break live analysis
@@ -1628,6 +1630,13 @@ def _optfwd_grade(sym: Optional[str] = None) -> int:
             if res:
                 db.optfwd_close(t["id"], **res)
                 n += 1
+    for t in db.optfwd_hunt_watch(sym):    # stopped buys: did the index reach T1 anyway (a stop hunt)?
+        try:
+            h = optfwd.hunt(t, load_candles(_opt_underlying(_opt_meta(t["symbol"]), t["symbol"])["id"]), now)
+        except Exception:
+            continue
+        if h is not None:
+            db.optfwd_close(t["id"], hunted=h)
     return n
 
 
@@ -1688,7 +1697,8 @@ def _near_future(sym: str) -> Optional[str]:
     return min(futs, key=lambda r: r["expiry"])["instrument_key"] if futs else None
 
 
-def _india_bias(sym: str, meta: dict, candles: list[dict], ex: dict, flow: Optional[dict] = None) -> dict:
+def _india_bias(sym: str, meta: dict, candles: list[dict], ex: dict, flow: Optional[dict] = None,
+                entry_style: Optional[str] = None) -> dict:
     fut_key = _near_future(sym)
     partner = INDEX_PARTNER.get(sym)
     pc = None
@@ -1700,7 +1710,8 @@ def _india_bias(sym: str, meta: dict, candles: list[dict], ex: dict, flow: Optio
             pc = None
     return india.analyze(sym, candles, now_ms(), fut=_up_candles(fut_key) if fut_key else None,
                          vix=_up_candles("NSE_INDEX|India VIX", 4), partner=pc,
-                         flow=flow if flow is not None else _oi_flow(sym, ex["date"]))
+                         flow=flow if flow is not None else _oi_flow(sym, ex["date"]),
+                         entry_style=entry_style or get_account().get("indiaEntry", "market"))
 
 
 @app.get("/api/options/{symbol}/bias")
@@ -1778,9 +1789,13 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
     if meta["underlyingType"] == "INDEX":
         # Index options are traded intraday on the index's own read (OI flow, futures VWAP / OI, opening range,
         # fast structure, CPR, VIX, SMT), not the 4h-based top-down plan used for crypto and forex.
-        ib = _india_bias(sym, meta, candles, ex, flow)
+        ib = _india_bias(sym, meta, candles, ex, flow, acc.get("indiaEntry", "market"))
+        indialock.check(sym, ib, candles, now)     # a locked setup replaces the fresh plan (its levels never move)
         ip = ib.get("plan")
-        direction = ip["direction"] if ip and not ib["blocked"] and ib["regime"] != "walled" else None
+        held = (ib.get("lock") or {}).get("status") in ("active", "new")
+        # A walled market only rules out a market entry: a sweep or breakout setup is the way through the walls.
+        direction = ip["direction"] if ip and (held or not ib["blocked"] and (
+            ib["regime"] != "walled" or ip.get("kind") in ("sweep", "breakout"))) else None
         if ip:
             u = {"entry": ip["entry"], "stop": ip["stop"], "target": ip["tp2"], "tp1": ip["tp1"]}
     kind = "PE" if direction == "SHORT" else "CE"
@@ -1800,6 +1815,7 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
     rec = None
     menu = None
     pick_buy = None
+    style_trades: dict = {}
     if chain:
         risk_amt = float(acc.get("balance") or 0) * float(acc.get("riskPct") or 0) / 100 or None
         eta = None
@@ -1833,6 +1849,21 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
                 for c in menu["buy"]:
                     c.update(tp1At=ip.get("tp1At"), tp2At=ip.get("tp2At"), stopAt=ip.get("stopAt"), indexStop=ip["stop"],
                              indexTp1=ip["tp1"], indexTp2=ip["tp2"], indexEntry=ip["entry"])
+            # The live test's two entry styles, each from its own plan, priced on the same chain (optfwd.py).
+            es, mp = ib.get("entrySetup") or {}, ib.get("marketPlan")
+            rp = es.get("plan") if es.get("stage") == "ready" else mp if es.get("stage") == "trend" else None
+            walled_now = ib["regime"] == "walled"
+            for name, pl in (("market", mp if not walled_now else None),
+                             ("range", rp if rp and (not walled_now or rp.get("kind") in ("sweep", "breakout")) else None)):
+                if not pl or ib["blocked"]:
+                    continue
+                left = max(15, india.EXIT_BY_MIN - (n_ist.hour * 60 + n_ist.minute))
+                mm = opt.strike_menu(pl["direction"], {k: pl[k] for k in ("entry", "stop", "tp1", "tp2")}, chain, ex["t"],
+                                     now, meta["lotSize"], risk_amt, ivr, flow.get("walled"), ib["atr5"], exit_ms,
+                                     min(left, max(15, 5 * (abs(pl["tp2"] - pl["entry"]) / ib["atr5"]) ** 2)))
+                pk = next((c for c in mm["buy"] if mm.get("pick") and c["label"] == mm["pick"].get("label")), None)
+                if pk and pk["rr2"] >= 1.5:
+                    style_trades[name] = {"plan": pl, "cards": mm["buy"], "pick": pk["label"]}
             pick_buy = next((c for c in menu["buy"] if menu["pick"] and c["label"] == menu["pick"].get("label")), None)
             if pick_buy:
                 k_theta, iv_theta = pick_buy["strike"], pick_buy["iv"]
@@ -1921,11 +1952,28 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         lg = rec["legs"]
         head = (f"{rec['structure'].upper()}: " + " / ".join(f"{x['action']} {sym} {x['strike']:g} {x['kind']}" for x in lg)
                 + f" ({ex['date']}) · {rec['lots'] or 0} lot(s) of {meta['lotSize']}")
-    if ib and menu and menu["sell"] and (flow.get("walled") or {}).get("walled") and not ib["blocked"]:
+    if ib and menu and menu["sell"] and (flow.get("walled") or {}).get("walled") and not ib["blocked"] and not direction:
         verdict = "SELL (walled)"
         head = (f"WALLED {flow['walled']['support']:g}–{flow['walled']['resistance']:g}: "
                 + " and ".join(f"{x['label']} (₹{x['creditPerLot']:,.0f}/lot credit)" for x in menu["sell"])
                 + ". Buying CE/PE inside the walls mostly pays theta.")
+    if ib:
+        lk = ib.get("lock") or {}
+        strike = f" Strike chosen at entry: {lk['pick']}." if lk.get("pick") else ""
+        if lk.get("status") == "active":
+            # Holding a locked setup: not a new signal. The menu still prices the options at the live chain.
+            verdict, head = "HOLD", ib["headline"] + strike
+        elif lk.get("status") == "new":       # locked in the last 5 minutes (by an earlier read)
+            verdict, head = "TRADE", f"NEW {lk['direction']} setup. " + ib["headline"] + strike
+        elif verdict in ("TRADE", "WAIT", "NO TRADE") and ib.get("plan"):
+            st = indialock.confirm(sym, ib, verdict == "TRADE" and (menu or {}).get("buy") is not None,
+                                   (pick_buy or {}).get("label"), now)
+            if st == "forming":
+                verdict = "WAIT"
+                head = (f"{ib['plan']['direction']} forming: the read has to hold its direction at the next 5m close "
+                        "before it counts. Levels below are a preview.")
+            elif st == "new":
+                head = f"NEW {ib['plan']['direction']} setup locked ({ib['plan'].get('kind')}). " + head
     if chain:
         db.kv_set(f"ivlast:{sym}", {"t": now, "iv": chain.get("atmIv")})
     return {
@@ -1941,6 +1989,7 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         "expiryNotes": opt.expiry_notes(dte, now, ex["t"]), "checks": checks, "fundamentals": fund,
         "volumeNote": vol_note, "tokenSet": bool(os.environ.get("UPSTOX_ACCESS_TOKEN")),
         "chainSource": chain_src, "chainTime": chain_ts, "flow": flow, "indexBias": ib, "menu": menu,
+        **({"styleTrades": style_trades} if ib else {}),
     }
 
 

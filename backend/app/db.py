@@ -173,6 +173,10 @@ MIGRATIONS = [
     ("fwd_trades", "checks", "ALTER TABLE fwd_trades ADD COLUMN checks TEXT"),
     ("fwd_trades", "exit_rules", "ALTER TABLE fwd_trades ADD COLUMN exit_rules TEXT"),
     ("fwd_trades", "exit_reason", "ALTER TABLE fwd_trades ADD COLUMN exit_reason TEXT"),
+    ("fwd_trades", "hunted", "ALTER TABLE fwd_trades ADD COLUMN hunted INTEGER"),
+    ("opt_fwd", "style", "ALTER TABLE opt_fwd ADD COLUMN style TEXT"),
+    ("opt_fwd", "struct_idx", "ALTER TABLE opt_fwd ADD COLUMN struct_idx REAL"),
+    ("opt_fwd", "hunted", "ALTER TABLE opt_fwd ADD COLUMN hunted INTEGER"),
 ]
 
 _lock = threading.Lock()        # serialises writers (SQLite allows one writer at a time)
@@ -530,6 +534,13 @@ def fwd_active(instrument_id: int) -> list[dict]:
         "SELECT * FROM fwd_trades WHERE instrument_id = ? AND status IN ('pending', 'open') ORDER BY id", (instrument_id,))]
 
 
+def fwd_hunt_watch(instrument_id: int, since_ms: int) -> list[dict]:
+    """Recent losing shadow trades not yet checked for a stop hunt (did price reach TP1 after stopping them out?)."""
+    return [dict(r) for r in conn().execute(
+        "SELECT * FROM fwd_trades WHERE instrument_id = ? AND status = 'loss' AND hunted IS NULL AND exit_rules IS NOT NULL"
+        " AND closed_t >= ? ORDER BY id", (instrument_id, since_ms))]
+
+
 def fwd_update(tr_id: int, **fields) -> None:
     if not fields:
         return
@@ -632,7 +643,8 @@ def oi_snap_prune(before_ms: int) -> int:
 
 # ---------- index-options forward test (shadow trades on real premiums) ----------
 OPTFWD_COLS = ["symbol", "expiry", "expiry_ms", "side", "tag", "label", "direction", "legs", "opened_t", "entry", "risk",
-               "stop_idx", "tp1_idx", "tp2_idx", "be_idx", "lot", "picked", "score", "spot", "checks"]
+               "stop_idx", "tp1_idx", "tp2_idx", "be_idx", "lot", "picked", "score", "spot", "checks", "style",
+               "struct_idx"]
 
 
 def _optfwd_row(r) -> dict:
@@ -664,9 +676,18 @@ def optfwd_list(symbol: Optional[str] = None, status: Optional[str] = None, limi
 
 def optfwd_close(tid: int, **fields) -> None:
     keys = [k for k in fields if k in ("status", "closed_t", "exit", "exit_idx", "exit_reason", "half_t", "half_exit",
-                                       "pnl_unit", "pnl_lot", "r", "price_source")]
+                                       "pnl_unit", "pnl_lot", "r", "price_source", "hunted")]
     with _lock, conn() as c:
         c.execute(f"UPDATE opt_fwd SET {', '.join(k + ' = ?' for k in keys)} WHERE id = ?", [fields[k] for k in keys] + [tid])
+
+
+def optfwd_hunt_watch(symbol: Optional[str] = None) -> list[dict]:
+    """Bought options closed at their stop and not yet checked for a stop hunt."""
+    q, args = "SELECT * FROM opt_fwd WHERE status = 'closed' AND side = 'buy' AND exit_reason = 'stop' AND hunted IS NULL", []
+    if symbol:
+        q += " AND symbol = ?"
+        args.append(symbol.upper())
+    return [_optfwd_row(r) for r in conn().execute(q, args).fetchall()]
 
 
 def optfwd_clear() -> int:

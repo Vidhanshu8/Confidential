@@ -33,7 +33,7 @@ import { OptForward, OptionAnalysis } from '../models';
       Advice only: nothing is sent to a broker.</p>
     @if (err()) { <p class="neg">{{ err() }}</p> }
     @if (a(); as a) {
-      <div class="card hero" [class.go]="a.verdict === 'TRADE'" [class.stop]="a.verdict === 'NO TRADE'" [class.sell]="a.verdict === 'SELL (walled)'">
+      <div class="card hero" [class.go]="a.verdict === 'TRADE' || a.verdict === 'HOLD'" [class.stop]="a.verdict === 'NO TRADE'" [class.sell]="a.verdict === 'SELL (walled)'">
         <div class="row between">
           <div><span class="muted">{{ a.symbol }} · spot {{ fmtNum(a.spot) }} · lot {{ a.lotSize }} · expiry {{ a.expiry.date }} ({{ a.expiry.dte.toFixed(1) }} days)</span>
             <div class="verdict">{{ a.verdict }}</div>
@@ -130,8 +130,24 @@ import { OptForward, OptionAnalysis } from '../models';
             <div class="chk"><span [class]="c.vote === 1 ? 'pos' : c.vote === -1 ? 'neg' : 'muted'">{{ c.vote === 1 ? '▲' : c.vote === -1 ? '▼' : c.vote === 0 ? '•' : '–' }}</span>
               <div><b>{{ c.label }}</b> <span class="muted small">w{{ c.weight }}</span><div class="muted small">{{ c.detail }}</div></div></div>
           }
+          @if (b.lock; as lk) {
+            @switch (lk.status) {
+              @case ('stopped-valid') { <p class="small warn-t"><b>Stopped, but still valid.</b> {{ lk.reason }}</p> }
+              @case ('hunted') { <p class="small warn-t">{{ lk.reason }}</p> }
+              @case ('new') { <p class="small pos"><b>New {{ lk.direction }} setup locked</b> ({{ kindName(lk.kind) }}){{ lk.pick ? ' · strike ' + lk.pick : '' }}. Levels stay fixed.</p> }
+              @case ('active') { <p class="small pos"><b>Locked {{ lk.direction }}</b> ({{ kindName(lk.kind) }}) · {{ lk.minutes }} min · now {{ (lk.progressR ?? 0) >= 0 ? '+' : '' }}{{ (lk.progressR ?? 0).toFixed(2) }}R{{ lk.tp1Hit ? ' · T1 hit, stop at breakeven' : '' }}{{ lk.pick ? ' · strike ' + lk.pick : '' }}</p>
+                @if (b.fresh; as f) { <p class="muted small">Latest read alone: {{ f.bias }} {{ f.score > 0 ? '+' : '' }}{{ f.score }}. Not a reason to exit; your stop is.</p> } }
+              @default { <p class="small" [class.neg]="lk.status === 'exit' || lk.status === 'invalidated'">{{ lk.status === 'exit' || lk.status === 'invalidated' ? 'Get out: ' : 'Last setup ended: ' }}{{ lk.reason }}</p> }
+            }
+          }
+          @if (b.entrySetup; as es) {
+            @if (es.range || es.stage !== 'trend') {
+              <p class="small">@if (es.range; as r) { Range <b>{{ fmtNum(r.lo) }}–{{ fmtNum(r.hi) }}</b> ({{ r.candles * 5 }} min, {{ r.state }}) · }
+                entry style <b>{{ b.entryStyle === 'range' ? 'range (sweep / retest)' : 'market' }}</b> · <span class="muted">{{ es.note }}</span></p>
+            }
+          }
           @if (b.plan; as p) {
-            <p class="small">Index plan: <b>{{ p.direction }}</b> at {{ fmtNum(p.entry) }} · stop {{ fmtNum(p.stop) }} ({{ p.stopAt }}) ·
+            <p class="small">Index plan{{ p.kind && p.kind !== 'market' ? ' (' + kindName(p.kind) + ')' : '' }}: <b>{{ p.direction }}</b> at {{ fmtNum(p.entry) }} · stop {{ fmtNum(p.stop) }} ({{ p.stopAt }}) ·
               T1 {{ fmtNum(p.tp1) }} ({{ p.tp1At }}, {{ p.rr1?.toFixed(1) }}R) · T2 {{ fmtNum(p.tp2) }} ({{ p.tp2At }}, {{ p.rr2?.toFixed(1) }}R)</p>
           }
           <h3>Levels</h3>
@@ -223,6 +239,26 @@ import { OptForward, OptionAnalysis } from '../models';
         <p class="muted small">Every live TRADE records both the ATM and the ITM card; every SELL (walled) records its spreads. Exits follow the card on
           the index's 1m candles (stop · half at T1 then breakeven · T2 · 15:15), priced from the option's last price in the stored chain snapshots.
           {{ f.running ? 'Recording during market hours.' : 'Not recording: the chain poller in the backend is off.' }}</p>
+        @if (f.summary.styles; as st) {
+          @if (st['market'].n || st['range'].n) {
+            <h3>Entry style: market vs range (sweep / breakout retest)</h3>
+            <p class="muted small">Both styles are recorded on the same days whichever one your panel uses. <b>Hunted</b> = bought options stopped out
+              at their stop after which the index still reached T1 the same day (before a 5m close beyond the setup's structure): the
+              "stopped, then it worked" losses. Decide after 30+ closed trades each, on average R and ₹ per lot, not on hunts alone.</p>
+            <table class="tbl">
+              <thead><tr><th>Style</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Total R</th><th class="num">₹ per lot</th><th class="num">Hunted</th></tr></thead>
+              <tbody>
+                @for (row of [['Market entry', st['market']], ['Range: sweep / retest', st['range']]]; track $index) {
+                  @let s = $any(row[1]);
+                  <tr><td>{{ row[0] }}</td><td class="num">{{ s.n }}</td><td class="num">{{ s.winRate?.toFixed(0) }}</td>
+                    <td class="num" [class.pos]="(s.avgR ?? 0) > 0" [class.neg]="(s.avgR ?? 0) < 0">{{ s.avgR?.toFixed(2) }}</td>
+                    <td class="num">{{ s.totalR?.toFixed(1) }}</td><td class="num">{{ fmtNum(s.pnlPerLot) }}</td>
+                    <td class="num">{{ s.huntChecked ? s.hunted + '/' + s.huntChecked + ' stops' : '–' }}</td></tr>
+                }
+              </tbody>
+            </table>
+          }
+        }
         @if (f.summary.overall.n) {
           <table class="tbl">
             <thead><tr><th>Group</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Total R</th><th class="num">₹ per lot</th></tr></thead>
@@ -240,9 +276,9 @@ import { OptForward, OptionAnalysis } from '../models';
             <thead><tr><th>Opened</th><th>Trade</th><th class="num">Entry</th><th class="num">Exit</th><th>Why out</th><th class="num">R</th><th class="num">₹/lot</th></tr></thead>
             <tbody>
               @for (t of f.trades.slice(0, 30); track t.id) {
-                <tr><td>{{ when(t.opened_t) }}</td><td>{{ t.side === 'buy' ? 'BUY' : '' }} {{ t.symbol }} {{ t.label }} <span class="muted">{{ t.tag }}{{ t.picked ? ' ★' : '' }}</span></td>
+                <tr><td>{{ when(t.opened_t) }}</td><td>{{ t.side === 'buy' ? 'BUY' : '' }} {{ t.symbol }} {{ t.label }} <span class="muted">{{ t.tag }}{{ t.picked ? ' ★' : '' }}{{ t.side === 'buy' ? ' · ' + (t.style ?? 'market') : '' }}</span></td>
                   <td class="num">{{ fmtNum(t.entry) }}</td><td class="num">{{ t.exit != null ? fmtNum(t.exit) : 'open' }}</td>
-                  <td>{{ t.exit_reason ?? '' }}{{ t.price_source === 'model' ? ' (model price)' : '' }}</td>
+                  <td>{{ t.exit_reason ?? '' }}{{ t.price_source === 'model' ? ' (model price)' : '' }}{{ t.hunted ? ' · hunted' : '' }}</td>
                   <td class="num" [class.pos]="(t.r ?? 0) > 0" [class.neg]="(t.r ?? 0) < 0">{{ t.r != null ? t.r.toFixed(2) : '' }}</td>
                   <td class="num">{{ t.pnl_lot != null ? fmtNum(t.pnl_lot) : '' }}</td></tr>
               }
@@ -309,6 +345,7 @@ export class OptionsPage {
     return [{ name: 'All', s: f.summary.overall }, { name: 'Suggested strike only', s: f.summary.picked },
       ...Object.entries(f.summary.groups).map(([name, s]) => ({ name, s }))].filter((g) => g.s.n);
   }
+  kindName(k?: string | null) { return ({ sweep: 'range sweep', breakout: 'breakout retest', market: 'market entry' } as Record<string, string>)[k ?? ''] ?? k ?? ''; }
   when(t: number) { return new Date(t).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); }
   dOi(q: { oi: number | null; prevOi: number | null }) { return q.oi != null && q.prevOi != null ? q.oi - q.prevOi : null; }
   big(x: number | null | undefined) {

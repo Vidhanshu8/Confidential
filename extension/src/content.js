@@ -46,6 +46,7 @@
   let optAt = 0;
   let optBusy = false;
   let optKey;                // last alerted verdict (undefined = first read: no alert), so each new call notifies once
+  let optEndKey;             // last alerted end of a locked India setup (undefined = first read: no alert)
   const APPROACH_ATR = 0.5; // within half a levels-TF ATR of the zone = "approaching"
   const REARM_ATR = 1.0;    // must move this far away again before the same zone can re-alert
   const PAPER_MS = 4000;
@@ -366,10 +367,10 @@
       chrome.runtime.sendMessage({ type: 'notify', action: `${p.verdict} ${p.direction}`, site: site.label || HOST,
         price: `Entry ${fmt(p.entry)} · Stop ${fmt(p.stop)} · Target ${fmt(p.target)}`,
         reason: lastSize && lastSize.ok ? `Size ${fmtQty(lastSize)}` : (p.headline || '') }).catch(() => {});
-    } else if (['stopped', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) && prev && prev.lock && ['active', 'new'].includes(prev.lock.status)) {
+    } else if (['stopped', 'stopped-valid', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) && prev && prev.lock && ['active', 'new'].includes(prev.lock.status)) {
       lastAlerted = key;
       const urgent = lock.status === 'exit' || lock.status === 'invalidated';
-      chrome.runtime.sendMessage({ type: 'notify', action: urgent ? `EXIT ${lock.direction || ''} NOW` : `Setup ended (${lock.status})`, site: site.label || HOST,
+      chrome.runtime.sendMessage({ type: 'notify', action: urgent ? `EXIT ${lock.direction || ''} NOW` : lock.status === 'stopped-valid' ? 'Stopped out, setup still valid' : `Setup ended (${lock.status})`, site: site.label || HOST,
         price: fmt(lastPrice), reason: lock.reason || '' }).catch(() => {});
     }
   }
@@ -768,6 +769,8 @@
     const status = lock.status === 'active'
       ? `<div class="sub pos">Locked setup · ${lock.candles} of ${lock.maxAge} candles · now ${lock.progressR >= 0 ? '+' : ''}${(lock.progressR || 0).toFixed(2)}R</div>`
       : lock.status === 'new' ? '<div class="sub pos">New setup, confirmed on candle close</div>'
+      : lock.status === 'stopped-valid' ? `<div class="sub warn-t" style="word-break:normal"><b>Stopped, but still valid.</b> ${esc(lock.reason || '')}</div>`
+      : lock.status === 'hunted' ? `<div class="sub warn-t" style="word-break:normal">${esc(lock.reason || '')}</div>`
       : ['stopped', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) ? `<div class="sub ${exitNow ? 'neg' : ''}">${exitNow ? 'Get out: ' : 'Last setup ended: '}${esc(lock.reason || lock.status)}</div>` : '';
     const ladder = (p.roles || []).map((r) => `<div class="sub rung"><b class="${r.status === 'ok' ? 'pos' : r.status === 'fail' ? 'neg' : r.status === 'wait' ? 'warn-t' : ''}">${r.status === 'ok' ? '✓' : r.status === 'wait' ? '…' : r.status === 'fail' ? '✗' : '○'}</b> ${esc(r.label)} ${esc(r.name)}: ${esc(r.detail)}</div>`).join('');
     const xr = p.exitRules;
@@ -971,6 +974,7 @@
       optErr = '';
       optAt = 0;
       optKey = undefined;
+      optEndKey = undefined;
       render();
     }
     if (!sym || optBusy || backend.ok === false && !force || (!force && Date.now() - optAt < INDIA_MS) || document.hidden) return;
@@ -993,6 +997,15 @@
   }
   function indiaAlert(a) {
     const m = a.menu || {};
+    const lk = (a.indexBias && a.indexBias.lock) || {};
+    const endKey = ['stopped-valid', 'stopped', 'target', 'closed', 'invalidated', 'exit', 'expired'].includes(lk.status) ? `E|${lk.status}|${lk.direction}` : null;
+    if (endKey && optEndKey !== undefined && endKey !== optEndKey && settings.notify) {
+      chime(['exit', 'invalidated'].includes(lk.status));
+      chrome.runtime.sendMessage({ type: 'notify', action: ['exit', 'invalidated'].includes(lk.status) ? `${a.symbol}: EXIT ${lk.direction} NOW`
+        : lk.status === 'stopped-valid' ? `${a.symbol}: stopped, setup still valid` : `${a.symbol}: setup ended (${lk.status})`,
+        site: site ? site.label || HOST : HOST, price: fmt(a.spot), reason: lk.reason || '' }).catch(() => {});
+    }
+    optEndKey = endKey;
     const key = a.verdict === 'TRADE' ? `T|${(m.pick || {}).label}` : a.verdict === 'SELL (walled)' ? `S|${a.flow && a.flow.walled && a.flow.walled.support}|${a.flow && a.flow.walled && a.flow.walled.resistance}` : null;
     if (key && optKey !== undefined && key !== optKey && settings.notify) {
       chime(true);
@@ -1018,7 +1031,17 @@
     const b = a.indexBias || {}, m = a.menu || { buy: [], sell: [], notes: [] }, f = a.flow || {};
     const pick = m.pick || {};
     const long = b.plan && b.plan.direction === 'LONG';
-    const col = a.verdict === 'TRADE' ? (long ? '#0f9d58' : '#b31412') : a.verdict === 'SELL (walled)' ? '#b45309' : a.verdict === 'WAIT' ? '#b45309' : '#4b5563';
+    const col = a.verdict === 'TRADE' || a.verdict === 'HOLD' ? (long ? '#0f9d58' : '#b31412') : a.verdict === 'SELL (walled)' ? '#b45309' : a.verdict === 'WAIT' ? '#b45309' : '#4b5563';
+    const lk = b.lock || {}, es = b.entrySetup || {}, rg = es.range;
+    const kindTxt = { sweep: 'range sweep', breakout: 'breakout retest', market: 'market entry' };
+    const lockHtml = ['new', 'active'].includes(lk.status)
+      ? `<div class="sub pos" style="word-break:normal"><b>Locked ${esc(lk.direction)}</b> (${esc(kindTxt[lk.kind] || lk.kind || '')}) · ${lk.minutes || 0} min · now ${(lk.progressR || 0) >= 0 ? '+' : ''}${(lk.progressR || 0).toFixed(2)}R${lk.tp1Hit ? ' · T1 hit, stop at breakeven' : ''}${lk.pick ? ` · strike ${esc(lk.pick)}` : ''}</div>
+         ${b.fresh ? `<div class="sub">Latest read alone: ${esc(b.fresh.bias)} ${b.fresh.score > 0 ? '+' : ''}${b.fresh.score}${b.fresh.plan ? ` (${esc(b.fresh.plan.direction)} from ${idx(b.fresh.plan.entry)})` : ''}: not a reason to exit; your stop is.</div>` : ''}`
+      : lk.status === 'stopped-valid' ? `<div class="sub warn-t" style="word-break:normal"><b>Stopped, but still valid.</b> ${esc(lk.reason || '')}</div>`
+      : lk.status === 'hunted' ? `<div class="sub warn-t" style="word-break:normal">${esc(lk.reason || '')}</div>`
+      : lk.status ? `<div class="sub ${['exit', 'invalidated'].includes(lk.status) ? 'neg' : ''}" style="word-break:normal">${['exit', 'invalidated'].includes(lk.status) ? 'Get out: ' : 'Last setup ended: '}${esc(lk.reason || lk.status)}</div>` : '';
+    const setupHtml = rg || (es.stage && es.stage !== 'trend')
+      ? `<div class="sub" style="word-break:normal">${rg ? `Range <b>${idx(rg.lo)}–${idx(rg.hi)}</b> (${rg.candles * 5} min, ${esc(rg.state)}) · ` : ''}entry style: <b>${b.entryStyle === 'range' ? 'range (sweep / retest)' : 'market'}</b>${es.note && !(a.headline || '').includes(es.note) ? ` · ${esc(es.note)}` : ''}</div>` : '';
     const sh = indiaShift();
     const idx = (x) => (x == null ? '–' : fmt(x + sh));
     const card = (c) => `<div class="paper${pick.label === c.label ? ' picked' : ''}">
@@ -1046,6 +1069,7 @@
       ${chips}
       <div class="sig" style="background:${col};font-size:16px">${esc(a.verdict)}${m.preview ? ' · preview' : ''}</div>
       <div class="sub" style="color:#d1d5db;word-break:normal">${esc(a.headline)}</div>
+      ${lockHtml}${setupHtml}
       ${(b.gates || []).filter((g) => !(a.headline || '').includes(g)).map((g) => `<div class="sub warn-t">▲ ${esc(g)}</div>`).join('')}
       <div class="sub">Index bias <b class="${b.bias === 'BULLISH' ? 'pos' : b.bias === 'BEARISH' ? 'neg' : ''}">${esc(b.bias || '–')} ${b.score > 0 ? '+' : ''}${b.score ?? ''}</b> ·
         OI flow ${esc(f.ok && !f.warming ? f.bias : 'warming up')}${f.walled && f.walled.walled ? ` · <b class="warn-t">WALLED ${fmt(f.walled.support + sh)}–${fmt(f.walled.resistance + sh)}</b>` : ''}</div>

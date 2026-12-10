@@ -205,3 +205,66 @@ def test_walled_menu_sells_spreads_at_the_walls_and_buys_nothing():
         assert x["legs"][0]["action"] == "SELL" and x["legs"][1]["action"] == "BUY"
         assert 0 < x["credit"] < x["width"] and x["maxLossPerLot"] == (x["width"] - x["credit"]) * 65
     assert any("iron condor" in n for n in m["notes"])
+
+
+def test_index_setup_forms_locks_and_holds_through_the_endpoint(monkeypatch):
+    """Market entry: WAIT (forming) on first sight, TRADE once it holds into the next 5m candle, then HOLD with the
+    locked levels even when the fresh read re-anchors. Both entry styles are offered to the live test."""
+    import time
+    from fastapi.testclient import TestClient
+    from app import indialock, main
+    now = (int(time.time() * 1000) // 300_000) * 300_000 + 30_000
+    exp = opt._session_close(now + 4 * DAY)
+    rows, _ = _chain(exp=exp)
+    iid = main.db.upsert_instrument("opt-lock", "NIFTY lock test", "test", None, 60)
+    main.db.add_candles(iid, [{"t": now - (300 - i) * 60_000, "o": 25000, "h": 25005, "l": 24995, "c": 25000}
+                              for i in range(300)])
+    meta = {"ok": True, "symbol": "NIFTY", "underlyingKey": "NSE_INDEX|Nifty 50", "underlyingType": "INDEX", "lotSize": 65,
+            "expiries": [{"t": exp, "date": "2099-01-01", "weekly": True, "dte": (exp - now) / DAY}]}
+    take = {"verdict": "TAKE", "direction": "LONG", "score": 80, "headline": "LONG", "entry": 25000.0, "stop": 24900.0,
+            "tp1": 25150.0, "tp2": 25300.0, "target": 25300.0, "rr": 3.0, "roles": [], "stage": "ready", "warnings": [],
+            "exitRules": {"atrEntry": 12.0}}
+    entry = {"v": 25000.0}
+
+    def bias(*a, **k):
+        mp = {"direction": "LONG", "kind": "market", "entry": entry["v"], "stop": entry["v"] - 60, "stopAt": "PDL",
+              "risk": 60.0, "tp1": entry["v"] + 150, "tp1At": "R1", "tp2": entry["v"] + 300, "tp2At": "R2", "rr1": 2.5,
+              "rr2": 5.0, "structure": None, "triggerT": None, "blockedBy": None}
+        return {"ok": True, "bias": "BULLISH", "score": 60, "headline": "NIFTY BULLISH", "blocked": False,
+                "regime": "trend", "atr5": 12.0, "plan": mp, "marketPlan": mp,
+                "entrySetup": {"stage": "trend", "note": "", "range": None, "plan": None}, "checks": []}
+    monkeypatch.setattr(main, "_opt_meta", lambda s: meta)
+    monkeypatch.setattr(main, "_opt_underlying", lambda m, s: main.db.get_instrument(iid))
+    monkeypatch.setattr(main, "make_plan", lambda inst, cs: dict(take))
+    monkeypatch.setattr(main, "stable_view", lambda inst, cs, p, commit: p)
+    monkeypatch.setattr(main, "_india_bias", bias)
+    nse_date = opt.datetime.strptime("2099-01-01", "%Y-%m-%d").strftime("%d-%m-%Y")
+
+    def side(q):
+        return {"expiryDate": nse_date, "lastPrice": q["ltp"], "change": q["ltp"] - q["close"], "openInterest": q["oi"],
+                "changeinOpenInterest": q["oi"] - q["prevOi"], "totalTradedVolume": 1000, "impliedVolatility": 13.0,
+                "underlyingValue": 25000.0}
+    monkeypatch.setattr(main.marketdata, "nse_option_chain", lambda sym, d, index: {"records": {
+        "underlyingValue": 25000.0, "timestamp": "09-Dec-2026 12:00:00",
+        "data": [{"strikePrice": r["strike"], "CE": side(r["ce"]), "PE": side(r["pe"])} for r in rows]}})
+    main.db.kv_set("account", {**main.get_account(), "balance": 500_000, "riskPct": 1.0})
+    indialock.clear("NIFTY")
+    c = TestClient(main.app)
+    clock = {"t": now}
+    monkeypatch.setattr(main, "now_ms", lambda: clock["t"])
+    j = c.get("/api/options/NIFTY").json()
+    assert set(j["styleTrades"]) == {"market", "range"}          # trend: both styles would enter here
+    if j["verdict"] != "WAIT":                                     # option-side checks may veto; then nothing locks
+        assert j["verdict"] == "NO TRADE"
+        return
+    assert "forming" in j["headline"]
+    clock["t"] = now + 300_000
+    j = c.get("/api/options/NIFTY").json()
+    assert j["verdict"] == "TRADE" and j["indexBias"]["lock"]["status"] == "new"
+    clock["t"] = now + 11 * 60_000                                # past the 5 "new" minutes
+    entry["v"] = 24990.0                                           # the fresh read re-anchors lower
+    j = c.get("/api/options/NIFTY").json()
+    assert j["verdict"] == "HOLD" and j["indexBias"]["plan"]["entry"] == 25000.0
+    assert j["indexBias"]["fresh"]["plan"]["entry"] == 24990.0 and "Levels are fixed" in j["headline"]
+    indialock.clear("NIFTY")
+    main.db.kv_set("ivhist:NIFTY", {})

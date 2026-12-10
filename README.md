@@ -198,10 +198,29 @@ from (*Stop placement: 1m pullback swing*), at least 1 ATR from entry, plus a bu
 about a third of the risk of a stop beyond the 15m sweep, so a bigger position for the same money, but it gets hit
 more often. The 15m extreme is still where the *idea* dies: after a 1m stop-out you can re-enter on a new trigger.
 TP1 is the nearest liquidity (take partials). TP2 is the next **external** pool: the 15m range extreme, 4h
-liquidity, or the previous day's / week's high or low. The Live test shadow-trades every setup with both stops
-("Stop placement" table), so live results decide which one pays. A choppy 5m lowers the score but no longer blocks
+liquidity, or the previous day's / week's high or low. A choppy 5m lowers the score but no longer blocks
 a setup (a sweep-and-reverse always looks choppy). Major FX pairs are never blocked as "thin" because a free 1m feed
 gives one price per candle; you get a note to use a broker feed instead.
+
+**Stop hunts on the short timeframes.** A tight 1m stop is exactly where the market likes to sweep: price wicks
+through it, stops you out, then runs to the target the plan named. Three things handle this:
+
+- *Stopped, but still valid* (panel and dashboard). After a stop-out the panel no longer just says "setup ended". As
+  long as no 5m candle has *closed* beyond the 15m tap/sweep extreme, it says the 15m setup is still valid, that the
+  stop was only a wick, and that you should re-enter only on a **new** 1m trigger with fresh size (no averaging down,
+  no blind re-entry). If price then reaches TP1 it says so: *Stop hunt*. A desktop alert fires on the stop-out.
+- *Three stop styles, tested live side by side.* Every top-down setup is shadow-traded three ways at the same moment:
+  **1m swing** (the tight stop the panel shows today; a wick through it is a loss), **15m extreme with a close exit**
+  (stop beyond the 15m extreme; cut early only when a 5m candle *closes* beyond it, so a wick-and-reclaim doesn't stop
+  you; same money risk means a smaller position), and **limit + 15m extreme** (the same, entered on a limit in the
+  5m FVG/OB instead of at market; it waits 30 entry candles and counts as *unfilled* if price leaves without it).
+- *Hunted rate.* After every losing top-down shadow trade, price is watched for 20 more 5m candles. If it reaches TP1
+  before a 5m candle closes beyond the 15m extreme, the loss is counted as **hunted**. The *Live test* page shows,
+  per stop style: win rate, average R after costs, total R, drawdown, hunted (x of y losses) and the limit fill rate.
+
+The panel keeps showing the 1m swing stop (the *Stop placement* setting is unchanged). Once each style has 30+ closed
+live trades, switch only if another style beats it on average R and total R after costs; a lower hunted rate alone
+isn't enough, because the wider stop also means a smaller position and smaller R per win.
 
 **Stable signals (classic engine).** Plans run on closed candles of at least 5 minutes (*Plan timeframe at least*). Extension
 1-minute candles are combined and the forming candle is ignored, so a plan can only change when a candle closes. A new
@@ -531,6 +550,37 @@ says so and no option buy is suggested. Futures, India VIX and the partner index
 For index options the options analysis now uses this bias (not the top-down plan) for the direction and the levels
 the premium entry / stop / target are priced from.
 
+### Ranges, sweeps and the setup lock (India)
+A read can be right about the direction and still lose at market: when the index is stuck in a range, the obvious
+stops sit just beyond the range's low and high, and the market usually takes them before it moves.
+
+  * **Range detection** (on the index's own 5m candles, not only the OI walls): 8+ closed 5m candles (40 min) within
+    2.5 × the 5m ATR. For index options a slow grind inside that band counts as a range too: a bought option loses to
+    theta while the index crawls. (The detector can also require back-and-forth, i.e. little net drift and the closes
+    crossing the middle of the band, which is the right test where theta doesn't apply; the index read doesn't use it.)
+    The panel and the Options page show the range and its state.
+  * **Entry style** (*Account & Risk → India entry style*). **Market** (default, the original behaviour): enter at the
+    current price whenever the read has a direction; inside a range you get a warning that the entry is exposed to the
+    sweep. **Range**: inside a range there is no market entry. You get in one of two ways:
+    - *Sweep:* price takes the range edge **against** the read (below the low for a long), a 5m candle closes back
+      inside within 3 candles, then a 1m candle closes beyond the high (low) of the three before it, within 30 min.
+      Entry at that close, stop beyond the sweep's wick, TP1 the far side of the range (partials), TP2 the next level
+      beyond it (or a range's width), which must pay 1.5R+.
+    - *Breakout:* two 5m closes beyond the edge **with** the read, then a retest of the edge (within an hour) that
+      closes back outside it. Stop back inside the range, targets a range's width on.
+
+    A setup seen more than 10 minutes after its trigger is a missed entry: it is not chased. A range that breaks
+    against the read means no trade. Outside a range the market entry stands.
+  * **The lock.** The read is rebuilt every refresh and a market entry is always "the current price", so without a
+    lock a dip toward the stop just re-anchors the plan lower. Now, once a setup is confirmed (a market entry must hold
+    its direction into the next 5m candle first: "forming"; a sweep / breakout is its own confirmation), its entry,
+    stop, T1, T2 and suggested strike are fixed. The verdict reads **TRADE** for 5 minutes, then **HOLD**; the latest
+    read is shown beside it but a dip in the score does not end it. It ends on the stop (after T1, the stop is the
+    entry), T2, a 5m close back through the setup's structure (the sweep's wick / the broken edge), the read giving
+    the opposite trade, 15:15, or two hours without T1, and the panel says which (with an alert).
+  * **After a stop-out** on a sweep / breakout: *Stopped, but still valid* while no 5m candle has closed beyond the
+    structure (re-enter only on a new trigger with fresh size), then *Stop hunt* if the index reaches T1 anyway.
+
 ### Strikes: ATM and ITM to buy, hedged spreads to sell
 For index options `GET /api/options/{symbol}` returns a `menu` (shown as "Strikes" on the Options page):
 
@@ -553,7 +603,8 @@ On a NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY / SENSEX / BANKEX chart (any site
 as do Kite and Upstox) the panel detects the index from the site label, page title or URL and switches to
 **India options**:
 
-  * The verdict (TRADE / WAIT / NO TRADE / SELL (walled), "preview" outside trade hours) and the headline.
+  * The verdict (TRADE / HOLD / WAIT / NO TRADE / SELL (walled), "preview" outside trade hours) and the headline;
+    a locked setup with its minutes and R so far, or "stopped, but still valid"; the range and the entry style.
   * The ATM and ITM buy cards (premium zone, stop, T1 / T2, R:R, lots, theta per hour) with the suggested one
     highlighted, and the hedged spreads to sell.
   * Index bias and OI-flow state, WALLED with the two walls when price is boxed.
@@ -566,7 +617,7 @@ as do Kite and Upstox) the panel detects the index from the site label, page tit
 ### Forward test of the index-options read (live, real premiums)
 After each chain snapshot during market hours the backend runs the options read for NIFTY and BANKNIFTY. A live
 TRADE records **both** the ATM and the ITM card as shadow trades (so the two can be compared, ★ = the suggested one);
-a SELL (walled) records each hedged spread. One running set per index at a time.
+a SELL (walled) records each hedged spread.
 
   * Exits follow the card, on the index's 1m candles: stop at the index stop; half off at T1 and the rest's stop moves
     to the index entry; the rest at T2; everything out by 15:15. A candle touching both stop and target counts as the
@@ -574,6 +625,12 @@ a SELL (walled) records each hedged spread. One running set per index at a time.
   * Prices are real: entry = the ask at the signal (spreads: short bid − long ask); exits = the option's last traded
     price in the first snapshot at or after the exit (≤ 7 min later). Only a strike missing from the snapshot is priced
     with Black-Scholes, and the trade is marked "model price".
+  * **Entry styles:** every read is recorded as *market* (enter now) and as *range* (sweep / breakout retest, else
+    market) whenever each would trade, whichever style your panel uses, one running set per style per index. Range
+    trades also exit on a 5m close back through their structure. **Hunted** counts bought options stopped at their
+    stop after which the index still reached T1 the same day (before a 5m close beyond the structure). The Options
+    page shows both styles side by side: switch the panel to *Range* only if it beats *Market* on average R and ₹ per
+    lot after 30+ closed trades each.
   * `GET /api/options/forward` (and the Options page's "Forward test" card): win rate, average / total R and ₹ per lot,
     overall, for the suggested strike only, and per index × buy ATM / buy ITM / walled spreads; the last trades.
     `DELETE /api/options/forward` clears it. `TSA_OPT_FORWARD=0` turns recording off.

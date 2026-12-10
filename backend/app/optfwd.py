@@ -8,6 +8,14 @@ says SELL (walled), each hedged spread is. Exits follow what the card tells the 
     and a target counts as the stop (conservative).
   * Sell (credit spread): exit when a 5m candle closes beyond the stop level, else at 15:15.
 
+Entry styles (index buys). Every read is recorded twice when the two disagree, whatever style the panel uses, so they
+are compared on the same days: "market" enters at the current price whenever the read has a direction (the original
+behaviour); "range" waits, inside a range, for a sweep of the edge against the bias and a reclaim, or for a breakout
+and its retest (indiasetup.py), and otherwise enters like "market". Each style holds one running set per index. A
+sweep / breakout trade also exits when a 5m candle closes back through its structure (the sweep's wick, the broken
+edge), as the panel's lock tells you to. Hunted: a buy stopped out at its stop whose T1 was then reached the same day
+before a 5m close beyond its structure (or its stop, for market entries): the stop hunt this test is measuring.
+
 Prices are real: the buy entry is the ask (the credit: short bid - long ask) at the signal; each exit uses the option's
 last traded price in the first stored chain snapshot at or after the exit time (snapshots every 3 minutes). Only when
 a strike isn't in the snapshot is it priced with Black-Scholes at the entry IV. R = P&L per unit / premium at risk.
@@ -22,6 +30,7 @@ from typing import Optional
 
 from . import db
 from .options import IST, bs, years_to
+from .topdown import closed_beyond, closes_bucket
 
 EXIT_MIN = 15 * 60 + 15
 SNAP_WAIT_MS = 7 * 60_000     # use a snapshot at most this long after the exit trigger
@@ -42,6 +51,24 @@ def _exit_ms(t: int) -> int:
 
 
 # ---------------------------------------------------------------- recording
+def _buys(a: dict, now_ms: int, plan: dict, cards: list[dict], pick: Optional[str], style: str) -> list[dict]:
+    ib = a.get("indexBias") or {}
+    base = {"symbol": a["symbol"], "expiry": a["expiry"]["date"], "expiry_ms": a["expiry"]["t"], "opened_t": now_ms,
+            "lot": a["lotSize"], "score": ib.get("score"), "spot": a["spot"], "style": style,
+            "struct_idx": plan.get("structure"),
+            "checks": [{"key": c["key"], "vote": c["vote"]} for c in ib.get("checks") or []]}
+    out = []
+    for c in cards:
+        entry = c.get("ask") or c["ltp"]
+        # The card's premium stop is a model price at the index stop; keep its distance from the card's entry.
+        risk = max(0.05, c["entry"] - c["stop"])
+        out.append({**base, "side": "buy", "tag": c["tag"], "label": c["label"], "direction": plan.get("direction"),
+                    "legs": [{"action": "BUY", "strike": c["strike"], "kind": c["kind"], "iv": c["iv"], "px": entry}],
+                    "entry": entry, "risk": risk, "stop_idx": plan.get("stop"), "tp1_idx": plan.get("tp1"),
+                    "tp2_idx": plan.get("tp2"), "be_idx": plan.get("entry"), "picked": int(c["label"] == pick)})
+    return out
+
+
 def from_analysis(a: dict, now_ms: int) -> list[dict]:
     """Shadow trades to open for one options read (empty unless it's a live TRADE or SELL (walled))."""
     m, ib = a.get("menu") or {}, a.get("indexBias") or {}
@@ -53,20 +80,12 @@ def from_analysis(a: dict, now_ms: int) -> list[dict]:
             "checks": [{"key": c["key"], "vote": c["vote"]} for c in ib.get("checks") or []]}
     pick = (m.get("pick") or {}).get("label")
     if a["verdict"] == "TRADE":
-        p = ib.get("plan") or {}
-        for c in m.get("buy") or []:
-            entry = c.get("ask") or c["ltp"]
-            # The card's premium stop is a model price at the index stop; keep its distance from the card's entry.
-            risk = max(0.05, c["entry"] - c["stop"])
-            out.append({**base, "side": "buy", "tag": c["tag"], "label": c["label"], "direction": p.get("direction"),
-                        "legs": [{"action": "BUY", "strike": c["strike"], "kind": c["kind"], "iv": c["iv"], "px": entry}],
-                        "entry": entry, "risk": risk, "stop_idx": p.get("stop"), "tp1_idx": p.get("tp1"),
-                        "tp2_idx": p.get("tp2"), "be_idx": p.get("entry"), "picked": int(c["label"] == pick)})
+        out += _buys(a, now_ms, ib.get("plan") or {}, m.get("buy") or [], pick, "market")
     elif a["verdict"] == "SELL (walled)":
         for x in m.get("sell") or []:
             sl, bl = x["legs"]
             kind = sl["kind"]
-            out.append({**base, "side": "sell", "tag": "walled " + kind, "label": x["label"],
+            out.append({**base, "style": "walled", "side": "sell", "tag": "walled " + kind, "label": x["label"],
                         "direction": "SHORT" if kind == "CE" else "LONG",   # the side that loses if price breaks out
                         "legs": [{"action": "SELL", "strike": sl["strike"], "kind": kind, "iv": None, "px": sl["premium"]},
                                  {"action": "BUY", "strike": bl["strike"], "kind": kind, "iv": None, "px": bl["premium"]}],
@@ -76,10 +95,18 @@ def from_analysis(a: dict, now_ms: int) -> list[dict]:
 
 
 def record(a: dict, now_ms: int) -> list[int]:
-    """Open shadow trades for this read, unless this symbol already has one running."""
-    if db.optfwd_list(symbol=a["symbol"], status="open"):
-        return []
-    return [db.optfwd_add(t) for t in from_analysis(a, now_ms)]
+    """Open shadow trades for this read: per entry style (a["styleTrades"]) and for the walled sell side, each only
+    while that style has nothing running on this index."""
+    running = {t.get("style") or "market" for t in db.optfwd_list(symbol=a["symbol"], status="open")}
+    if "styleTrades" not in a:   # older shape (no entry styles): one running set per index
+        return [] if running else [db.optfwd_add(t) for t in from_analysis(a, now_ms)]
+    ids = []
+    if a["verdict"] == "SELL (walled)" and "walled" not in running:
+        ids += [db.optfwd_add(t) for t in from_analysis(a, now_ms)]
+    for style, x in (a.get("styleTrades") or {}).items():
+        if style not in running:
+            ids += [db.optfwd_add(t) for t in _buys(a, now_ms, x["plan"], x["cards"], x.get("pick"), style)]
+    return ids
 
 
 # ---------------------------------------------------------------- grading
@@ -131,6 +158,11 @@ def grade(tr: dict, candles: list[dict], snaps: list[dict], now_ms: int) -> Opti
             if tr["tp2_idx"] is not None and (c["h"] >= tr["tp2_idx"] if long_ else c["l"] <= tr["tp2_idx"]):
                 exit_t, exit_idx, reason = c["t"] + 60_000, tr["tp2_idx"], "T2"
                 break
+            sx = tr.get("struct_idx")
+            if sx is not None and closes_bucket(c["t"], 60, 300) and c["t"] + 60_000 <= now_ms \
+                    and (c["c"] < sx if long_ else c["c"] > sx):
+                exit_t, exit_idx, reason = c["t"] + 60_000, c["c"], "structure (5m close)"
+                break
     else:
         # Credit spread: out when a 5m candle CLOSES beyond the stop level (direction = the losing breakout side).
         buckets: dict[int, dict] = {}
@@ -171,6 +203,24 @@ def grade(tr: dict, candles: list[dict], snaps: list[dict], now_ms: int) -> Opti
             "r": pnl / tr["risk"] if tr["risk"] else None, "price_source": src}
 
 
+def hunt(tr: dict, candles: list[dict], now_ms: int) -> Optional[int]:
+    """For a buy stopped out at its stop: 1 if the index then reached T1 the same day before a 5m close beyond the
+    structure (or the stop), 0 if not, None while the session is still running."""
+    if tr.get("tp1_idx") is None or tr.get("closed_t") is None:
+        return 0
+    long_ = tr["direction"] == "LONG"
+    level = tr.get("struct_idx") if tr.get("struct_idx") is not None else tr["stop_idx"]
+    day = _day(tr["opened_t"])
+    after = [c for c in candles if c["t"] >= tr["closed_t"] and _day(c["t"]) == day and _mins(c["t"]) < EXIT_MIN]
+    broke = closed_beyond(tr["direction"], level, after, 60, 300, now_ms)
+    for c in after:
+        if broke is not None and c["t"] >= broke["t"]:
+            return 0
+        if (c["h"] >= tr["tp1_idx"]) if long_ else (c["l"] <= tr["tp1_idx"]):
+            return 1
+    return 0 if now_ms >= _exit_ms(tr["opened_t"]) else None
+
+
 # ---------------------------------------------------------------- summary
 def summary(trades: list[dict]) -> dict:
     closed = [t for t in trades if t["status"] == "closed" and t["r"] is not None]
@@ -184,9 +234,21 @@ def summary(trades: list[dict]) -> dict:
 
     groups: dict[str, list] = {}
     for t in closed:
-        for g in (f"{t['symbol']} · all", f"{t['symbol']} · {t['side']} {t['tag']}"):
+        for g in (f"{t['symbol']} · all", f"{t['symbol']} · {t['side']} {t['tag']}",
+                  f"{t['symbol']} · {t.get('style') or 'market'} entry"):
             groups.setdefault(g, []).append(t)
+    def style_stats(name):
+        ts = [t for t in closed if (t.get("style") or "market") == name and t["side"] == "buy"]
+        st = stats(ts)
+        stopped = [t for t in ts if t.get("exit_reason") == "stop"]
+        checked = [t for t in stopped if t.get("hunted") is not None]
+        st.update(stopped=len(stopped), hunted=sum(1 for t in checked if t["hunted"]), huntChecked=len(checked),
+                  huntedPct=100 * sum(1 for t in checked if t["hunted"]) / len(checked) if checked else None,
+                  pickedOnly=stats([t for t in ts if t["picked"]]))
+        return st
+
     return {"overall": stats(closed), "picked": stats([t for t in closed if t["picked"]]),
+            "styles": {k: style_stats(k) for k in ("market", "range")},
             "groups": {k: stats(v) for k, v in sorted(groups.items())},
             "open": sum(1 for t in trades if t["status"] == "open")}
 

@@ -13,8 +13,19 @@ judged only on candles that arrive *after* the setup was issued, with the data l
     If that open is already past the stop or the target, the trade is void (gapped through).
   * Costs: the instrument's fee % (else the account's) on both sides, converted to R.
 
-A tenth track, "wide15m", takes the same top-down setups with the stop beyond the 15m tap/sweep extreme instead of
-under the 1m pullback swing, so the live results show which stop placement actually pays.
+Stop-hunt tracks (top-down engine). Every setup is also traded three ways on the same signal, to find out whether the
+short-timeframe stop hunts are costing more than a wider stop does (topdown.py "stopVariants"):
+  * "stop:swing"      tight stop beyond the 1m pullback swing; a wick through it is a loss.
+  * "stop:structure"  stop beyond the 15m tap/sweep extreme; the trade is cut early only when a 5m candle CLOSES
+                      beyond that extreme. Same money risk means a smaller position.
+  * "stop:limit"      as structure, but entered on a limit in the 5m FVG/OB. It waits up to LIMIT_FILL candles; if price
+                      leaves for the target without coming back, it is "unfilled" (counted in the fill rate).
+All three open together (only when none of them is in a trade), so they are compared on exactly the same setups.
+
+Hunted: after any losing top-down shadow trade, price is watched for up to HUNT_CANDLES confirm-TF candles. If it
+reaches TP1 before a confirm-TF candle closes beyond the 15m extreme, the trade was "hunted": stopped out of a setup
+that then worked. The hunted rate per stop style is the number this whole test is about.
+(Older rows of the retired "wide15m" track stay in the table but are no longer reported.)
 
 A ninth track, "probe", takes every setup that passes the hard gates (direction, POI/sweep/OTE entry, R:R after costs,
 structure, not choppy) whatever its confluence score, at the current stop buffer with single-target exits, and stores
@@ -36,13 +47,19 @@ from typing import Callable, Optional
 from . import db
 from .config import env
 from .plan import evaluate_managed, evaluate_outcome
-from .topdown import early_exit
+from .topdown import closed_beyond, early_exit
 
 VARIANT_BUFFERS = (0.1, 0.2, 0.3, 0.5)
 EXITS = ("target", "managed")
 FWD_MIN_TRADES = 30
 PROBE = "probe"
-WIDE = "wide15m"   # same setups as your settings, but with the wide stop beyond the 15m extreme (top-down engine)
+WIDE = "wide15m"   # retired track (wide stop beyond the 15m extreme); superseded by the STYLES tracks
+STYLES = ("swing", "structure", "limit")
+HUNT_CANDLES = 20  # confirm-TF candles after a stop-out during which reaching TP1 counts as a stop hunt
+
+
+def skey(style: str) -> str:
+    return f"stop:{style}"
 _last: dict[int, int] = {}       # instrument id -> last candle time processed for new entries
 _lock = threading.Lock()
 
@@ -68,10 +85,28 @@ def grade(tr: dict, candles: list[dict], now_ms: Optional[int] = None, candle_se
     d = 1 if tr["direction"] == "LONG" else -1
     upd: dict = {}
     entry, entry_t = tr["entry"], tr["entry_t"]
+    rules = json.loads(tr["exit_rules"]) if tr.get("exit_rules") else None
     if tr["status"] == "pending":
-        first = later[0]
-        entry, entry_t = first["o"], first["t"]
         aim = tr["tp1"] if tr["exits"] == "managed" and tr["tp1"] is not None else tr["target"]
+        lim = (rules or {}).get("limit")
+        if lim is not None:  # a limit order: wait for price to come back to it
+            fill = None
+            for i, c in enumerate(later):
+                if i >= int(rules.get("fillCandles") or 30):
+                    return {"status": "unfilled", "closed_t": c["t"], "exit_reason": "limit not filled in time"}
+                if (c["l"] <= lim) if d > 0 else (c["h"] >= lim):
+                    fill = c
+                    break
+                if (c["h"] >= aim) if d > 0 else (c["l"] <= aim):
+                    return {"status": "unfilled", "closed_t": c["t"],
+                            "exit_reason": "price ran to the target without coming back to the limit"}
+            if fill is None:
+                return None
+            entry_t = fill["t"]
+            entry = fill["o"] if (fill["o"] - lim) * d < 0 else lim  # gapped through the limit: filled at the open
+        else:
+            first = later[0]
+            entry, entry_t = first["o"], first["t"]
         if (entry - tr["stop"]) * d <= 0 or (aim - entry) * d <= 0:
             return {"status": "void", "entry": entry, "entry_t": entry_t, "closed_t": entry_t, "exit": entry}
         upd.update(status="open", entry=entry, entry_t=entry_t)
@@ -80,7 +115,6 @@ def grade(tr: dict, candles: list[dict], now_ms: Optional[int] = None, candle_se
         res = evaluate_managed(tr["direction"], entry_t - 1, tr["stop"], tr["tp1"], tr["tp2"], entry, path)
     else:
         res = evaluate_outcome(tr["direction"], entry_t - 1, tr["stop"], tr["target"], entry, path)
-    rules = json.loads(tr["exit_rules"]) if tr.get("exit_rules") else None
     if rules:  # top-down setups: the 1m exit rules a trader following the plan would act on
         closed = [c for c in path if now_ms is None or c["t"] + candle_sec * 1000 <= now_ms]
         ex = early_exit(tr["direction"], rules, closed)
@@ -98,11 +132,32 @@ def grade(tr: dict, candles: list[dict], now_ms: Optional[int] = None, candle_se
     return upd or None
 
 
+def hunt(tr: dict, candles: list[dict], now_ms: int, candle_sec: int = 60) -> Optional[int]:
+    """For a losing top-down shadow trade: 1 if price reached TP1 after the stop-out before a confirm-TF candle closed
+    beyond the 15m extreme (a stop hunt), 0 if the extreme broke or the window passed, None while still watching."""
+    rules = json.loads(tr["exit_rules"]) if tr.get("exit_rules") else {}
+    struct, aim = rules.get("structure"), tr["tp1"] if tr["tp1"] is not None else tr["target"]
+    if struct is None or tr["closed_t"] is None:
+        return 0 if struct is None else None
+    d = 1 if tr["direction"] == "LONG" else -1
+    csec = int(rules.get("confirmSec") or candle_sec)
+    end = tr["closed_t"] + HUNT_CANDLES * csec * 1000
+    after = [c for c in candles if tr["closed_t"] < c["t"] <= end]
+    broke = closed_beyond(tr["direction"], struct, after, candle_sec, csec, now_ms)
+    for c in after:
+        if broke is not None and c["t"] >= broke["t"]:
+            return 0
+        if (c["h"] >= aim) if d > 0 else (c["l"] <= aim):
+            return 1
+    return 0 if now_ms >= end else None
+
+
 def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float], dict], fee_pct: float,
-         live_ok: bool, probe: Optional[dict] = None, probe_buffer: float = 0.3, wide: Optional[dict] = None,
-         wide_exits: str = "managed") -> dict:
+         live_ok: bool, probe: Optional[dict] = None, probe_buffer: float = 0.3, styles: Optional[dict] = None,
+         style_exits: str = "managed") -> dict:
     """Grade open shadow trades, then open new ones for idle variants on a newly closed live candle.
-    plan_for(buffer) -> plan dict (core engine verdict for that stop buffer)."""
+    plan_for(buffer) -> plan dict (core engine verdict for that stop buffer).
+    styles: the top-down plan (raw verdict) whose "stopVariants" open the stop-style tracks."""
     iid = inst["id"]
     out = {"graded": 0, "opened": 0, "closed": 0}
     if not candles:
@@ -113,7 +168,11 @@ def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float
             if upd:
                 db.fwd_update(tr["id"], **upd)
                 out["graded"] += 1
-                out["closed"] += int(upd.get("status") in ("win", "loss", "expired", "void"))
+                out["closed"] += int(upd.get("status") in ("win", "loss", "expired", "void", "unfilled"))
+        for tr in db.fwd_hunt_watch(iid, now_ms - 2 * 86_400_000):
+            h = hunt(tr, candles, now_ms, inst["candle_sec"])
+            if h is not None:
+                db.fwd_update(tr["id"], hunted=h)
         last_t = candles[-1]["t"]
         if _last.get(iid) == last_t:
             return out
@@ -129,13 +188,19 @@ def step(inst: dict, candles: list[dict], now_ms: int, plan_for: Callable[[float
                 "score": probe["score"], "ref_price": probe["entry"], "stop": probe["stop"], "tp1": probe.get("tp1"),
                 "tp2": probe.get("tp2"), "target": probe["target"], "fee_pct": fee_pct,
                 "checks": {c["key"]: c["ok"] for c in probe.get("checks") or []}, "exit_rules": probe.get("exitRules")}))
-        if (wide and WIDE not in busy and wide.get("verdict") in ("TAKE", "CONSIDER") and wide.get("stop") is not None
-                and (wide.get("stopPlan") or {}).get("mode") == "structure"):
-            out["opened"] += int(db.fwd_add({
-                "instrument_id": iid, "variant": WIDE, "buffer": probe_buffer, "exits": wide_exits, "plan_t": last_t,
-                "issued_at": now_ms, "direction": wide["direction"], "verdict": wide["verdict"], "score": wide["score"],
-                "ref_price": wide["entry"], "stop": wide["stop"], "tp1": wide.get("tp1"), "tp2": wide.get("tp2"),
-                "target": wide["target"], "fee_pct": fee_pct, "exit_rules": wide.get("exitRules")}))
+        sv = (styles or {}).get("stopVariants") or {}
+        if (sv and styles.get("verdict") in ("TAKE", "CONSIDER") and styles.get("direction")
+                and not any(skey(k) in busy for k in STYLES)):
+            for k in STYLES:
+                v = sv.get(k)
+                if not v:
+                    continue
+                out["opened"] += int(db.fwd_add({
+                    "instrument_id": iid, "variant": skey(k), "buffer": probe_buffer, "exits": style_exits,
+                    "plan_t": last_t, "issued_at": now_ms, "direction": styles["direction"],
+                    "verdict": styles["verdict"], "score": styles["score"], "ref_price": v["entry"], "stop": v["stop"],
+                    "tp1": styles.get("tp1"), "tp2": styles.get("tp2"), "target": styles["target"], "fee_pct": fee_pct,
+                    "exit_rules": v["exitRules"]}))
         for b in VARIANT_BUFFERS:
             todo = [ex for ex in EXITS if vkey(b, ex) not in busy]
             if not todo:
@@ -168,7 +233,21 @@ def _stats(rows: list[dict]) -> dict:
             "winRatePct": 100 * len(wins) / len(rs) if rs else None, "avgR": sum(rs) / len(rs) if rs else None,
             "totalR": sum(rs), "profitFactor": sum(wins) / loss if loss else None, "maxDrawdownR": mdd,
             "avgCostR": sum(r["cost_r"] or 0 for r in closed) / len(closed) if closed else None,
-            "since": min((r["issued_at"] for r in rows), default=None)}
+            "since": min((r["issued_at"] for r in rows), default=None), **_hunt_stats(rows)}
+
+
+def _hunt_stats(rows: list[dict]) -> dict:
+    losses = [r for r in rows if r["status"] == "loss"]
+    checked = [r for r in losses if r.get("hunted") is not None]
+    hunted = sum(1 for r in checked if r["hunted"])
+    filled = sum(1 for r in rows if r["status"] in ("open", "win", "loss", "expired"))
+    unfilled = sum(1 for r in rows if r["status"] == "unfilled")
+    return {"losses": len(losses), "hunted": hunted, "huntChecked": len(checked),
+            "huntedPct": 100 * hunted / len(checked) if checked else None,
+            # share of ALL closed trades that were stop hunts: what the hunts cost you, whatever the win rate
+            "huntedOfClosedPct": 100 * hunted / sum(1 for r in rows if r["status"] in ("win", "loss", "expired"))
+            if any(r["status"] in ("win", "loss", "expired") for r in rows) else None,
+            "unfilled": unfilled, "fillRatePct": 100 * filled / (filled + unfilled) if filled + unfilled else None}
 
 
 def _recommend(by_variant: dict[str, dict], current: str) -> dict:
@@ -194,8 +273,8 @@ def summary(current_of: Callable[[int], str], instrument_id: Optional[int] = Non
     """current_of(instrument id) -> the variant matching that instrument's live settings."""
     rows = db.fwd_trades(instrument_id)
     probe_rows = [r for r in rows if r["variant"] == PROBE]
-    wide_rows = [r for r in rows if r["variant"] == WIDE]
-    rows = [r for r in rows if r["variant"] not in (PROBE, WIDE)]
+    style_rows = {k: [r for r in rows if r["variant"] == skey(k)] for k in STYLES}
+    rows = [r for r in rows if r["variant"] not in (PROBE, WIDE) and not r["variant"].startswith("stop:")]
     variants = [vkey(b, ex) for b in VARIANT_BUFFERS for ex in EXITS]
     overall = {v: _stats([r for r in rows if r["variant"] == v]) for v in variants}
     per = []
@@ -205,10 +284,10 @@ def summary(current_of: Callable[[int], str], instrument_id: Optional[int] = Non
         cur = current_of(iid)
         per.append({"id": iid, "label": mine[0]["label"], "current": cur, "variants": bv,
                     "recommendation": _recommend(bv, cur)})
-    recent = sorted((r for r in rows if r["status"] not in ("pending", "open")), key=lambda r: -(r["closed_t"] or 0))[:40]
-    active = [r for r in rows if r["status"] in ("pending", "open")]
+    shown = rows + [r for v in style_rows.values() for r in v]
+    recent = sorted((r for r in shown if r["status"] not in ("pending", "open")), key=lambda r: -(r["closed_t"] or 0))[:40]
+    active = [r for r in shown if r["status"] in ("pending", "open")]
     return {"variants": variants, "overall": overall, "perInstrument": per, "recent": recent, "active": active,
             "probe": _stats(probe_rows), "minTrades": FWD_MIN_TRADES, "enabled": enabled(),
-            "stopCompare": {"swing": _stats([r for r in rows if r["variant"] == current_of(r["instrument_id"])
-                                             and r["plan_t"] >= min((w["plan_t"] for w in wide_rows), default=1 << 62)]),
-                            "wide": _stats(wide_rows)}}
+            "stopStyles": {k: _stats(v) for k, v in style_rows.items()},
+            "huntedOverall": _hunt_stats([r for r in rows if r.get("exit_rules")])}

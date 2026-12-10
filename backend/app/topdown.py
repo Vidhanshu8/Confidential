@@ -39,6 +39,7 @@ TAP_WINDOW = 16        # levels-TF candles: a tap / sweep older than this (4h on
 CONFIRM_WINDOW = 24    # confirm-TF candles allowed between the tap and the confirming break (2h on 5m)
 ENTRY_WINDOW = 30      # entry-TF candles: a 1m trigger older than this is a missed entry
 DISPLACE_ATR = 2.5     # an entry-TF candle this many ATRs long, closing against you, is a crash candle
+LIMIT_FILL = 30        # entry-TF candles a limit order in the 5m FVG/OB waits to be filled (30 min on 1m)
 MAX_AGE_CONFIRM = 20   # an open setup expires after this many confirm-TF candles without stop or target
 
 
@@ -64,18 +65,46 @@ def _last_atr(a: dict, price: float) -> float:
     return next((x for x in reversed(a["atr"]) if x), None) or abs(price) * 0.001
 
 
+def closes_bucket(t: int, candle_sec: int, bucket_sec: int) -> bool:
+    """True if the candle starting at t (candle_sec long) is the last one of its bucket_sec candle: its close is the
+    bucket's close."""
+    if bucket_sec <= candle_sec:
+        return True
+    end = (t // (bucket_sec * 1000) + 1) * bucket_sec * 1000
+    return t + candle_sec * 1000 >= end
+
+
+def closed_beyond(direction: str, level: float, candles: list[dict], candle_sec: int, bucket_sec: int,
+                  now_ms: Optional[int] = None) -> Optional[dict]:
+    """First closed bucket_sec candle (built from candle_sec candles) that closes beyond `level` against the
+    direction, or None."""
+    d = 1 if direction == "LONG" else -1
+    for c in candles:
+        if now_ms is not None and c["t"] + candle_sec * 1000 > now_ms:
+            break
+        if closes_bucket(c["t"], candle_sec, bucket_sec) and (c["c"] - level) * d < 0:
+            return c
+    return None
+
+
 def early_exit(direction: str, rules: Optional[dict], path: list[dict]) -> Optional[dict]:
     """1m exit rules for an open position, checked on closed entry-TF candles after entry (oldest first).
-    rules: {"invalidation": price, "atrEntry": float, "entrySec": int}. Returns {t, exit, reason} or None.
+    rules: {"invalidation": price, "atrEntry": float, "entrySec": int} and optionally {"closeLevel", "closeSec"}: exit
+    when a closeSec candle closes beyond closeLevel (wicks through it don't count). Returns {t, exit, reason} or None.
     Opposite 5m CHoCHs are handled by the stability lock, which sees the live 5m structure."""
     if not rules:
         return None
     d = 1 if direction == "LONG" else -1
     inv, atr = rules.get("invalidation"), rules.get("atrEntry")
+    cl, csec, esec = rules.get("closeLevel"), int(rules.get("closeSec") or 0), int(rules.get("entrySec") or 60)
     for c in path:
         if inv is not None and (c["c"] - inv) * d < 0:
             return {"t": c["t"], "exit": c["c"], "reason": f"a {tf_label(rules.get('entrySec') or 60)} candle closed "
                                                             f"{'below' if d > 0 else 'above'} the entry low/high {inv:.6g}"}
+        if cl is not None and csec and closes_bucket(c["t"], esec, csec) and (c["c"] - cl) * d < 0:
+            return {"t": c["t"], "exit": c["c"], "reason": f"a {tf_label(csec)} candle closed "
+                                                            f"{'below' if d > 0 else 'above'} the 15m extreme {cl:.6g} "
+                                                            "(a close, not a wick: the level really broke)"}
         rng = c["h"] - c["l"]
         if atr and rng >= DISPLACE_ATR * atr and (c["c"] - c["o"]) * d < 0 and abs(c["c"] - c["o"]) >= 0.6 * rng:
             return {"t": c["t"], "exit": c["c"], "reason": f"a {rng / atr:.1f}x ATR displacement candle against the "
@@ -101,7 +130,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         "warnings": [], "entry": None, "limitEntry": None, "stop": None, "tp1": None, "tp2": None, "target": None,
         "rr1": None, "rr2": None, "rr": None, "mtf": [], "killZone": None, "regime": None, "blockers": [],
         "management": [], "smc": None, "t": candles[-1]["t"] if candles else None, "keyLevels": [], "ict": None,
-        "flow": _flow_summary(flow), "costs": None, "stopPlan": None, "guards": None, "roles": [], "stage": "data",
+        "flow": _flow_summary(flow), "costs": None, "stopPlan": None, "guards": None, "roles": [], "stage": "data", "stopVariants": None,
         "roleTfs": tfs, "planSec": tfs["entry"], "exitRules": None, "patterns": [], "poi": None,
     }
     if not candles:
@@ -435,6 +464,26 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if (price - stop) * d < 0.5 * eatr:
         stop = price - d * 0.5 * eatr
     plan["stopPlan"] = {**hp, "stop": stop, "mode": mode, "wideStop": wide["stop"]}
+    # The three stop styles the live forward test runs side by side on this setup (forward.py). The panel shows only
+    # the style in your settings; the live results decide whether another one should replace it.
+    #   swing:     tight stop beyond the 1m pullback swing; a wick through it ends the trade (the stop hunts target).
+    #   structure: stop beyond the 15m tap/sweep extreme (same money risk = smaller size); the trade ends early only
+    #              when a confirmation-TF candle CLOSES beyond that extreme, so a wick-and-reclaim doesn't stop you.
+    #   limit:     the structure stop and close rule, but entered on a limit in the 5m FVG/OB instead of at market.
+    floor = lambda x: x if (price - x) * d >= 0.5 * eatr else price - d * 0.5 * eatr
+    close_rule = {"closeLevel": struct, "closeSec": tfs["confirm"], "atrEntry": eatr, "entrySec": tfs["entry"],
+                  "confirmSec": tfs["confirm"], "structure": struct}
+    styles = {}
+    if swing is not None:
+        sw = hunt_proof_stop(price, swing, long_, catr, pools, buf_atr, spread, avoid=avoid)
+        if (sw["stop"] - wide["stop"]) * d > 0:
+            styles["swing"] = {"entry": price, "stop": floor(sw["stop"]),
+                               "exitRules": {"invalidation": None, "atrEntry": eatr, "entrySec": tfs["entry"],
+                                             "confirmSec": tfs["confirm"], "structure": struct, "stopMode": "swing"}}
+    styles["structure"] = {"entry": price, "stop": floor(wide["stop"]), "exitRules": {**close_rule, "stopMode": "structure"}}
+    if zone_mid is not None and (price - zone_mid) * d > 0 and (zone_mid - wide["stop"]) * d >= 0.5 * eatr:
+        styles["limit"] = {"entry": zone_mid, "stop": wide["stop"], "limit": True,
+                           "exitRules": {**close_rule, "stopMode": "limit", "limit": zone_mid, "fillCandles": LIMIT_FILL}}
     risk = (price - stop) * d
     # With the stop already under the 1m swing, the stop is the 1m invalidation. With the wide 15m stop, a 1m close
     # through the swing is the early exit.
@@ -514,6 +563,10 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         f"Exit if an opposite {cl} CHoCH prints. The confirmation that put you in is gone.",
         f"Take 50% at TP1 {tp1:.6g} ({rr1:.1f}R), move the stop to breakeven, trail behind {cl} swings to TP2 {tp2:.6g} ({rr2:.1f}R).",
     ]
+    for v in styles.values():
+        v["risk"] = (v["entry"] - v["stop"]) * d
+        v["rr"] = (target - v["entry"]) * d / v["risk"] if v["risk"] > 0 else None
+    plan["stopVariants"] = {k: v for k, v in styles.items() if v["risk"] > 0}
     if gates:
         plan.update(verdict="NO TRADE", headline=f"{side} entry triggered, but no trade: " + "; ".join(gates) + ".")
     elif score >= TAKE_SCORE:

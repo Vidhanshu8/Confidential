@@ -211,7 +211,7 @@ export interface Plan {
   stage?: 'data' | 'bias' | 'levels' | 'confirm' | 'entry' | 'ready';
   roles?: PlanRole[];
   exitRules?: { invalidation: number | null; atrEntry: number; entrySec: number; confirmSec: number; structure: number } | null;
-  lock?: { status: 'confirming' | 'new' | 'active' | 'stopped' | 'target' | 'invalidated' | 'expired' | 'exit'; have?: number; need?: number;
+  lock?: { status: 'confirming' | 'new' | 'active' | 'stopped' | 'stopped-valid' | 'hunted' | 'target' | 'invalidated' | 'expired' | 'exit'; have?: number; need?: number;
     candles?: number; maxAge?: number; progressR?: number; reason?: string; direction?: Direction; since?: number } | null;
   fresh?: { verdict: Verdict; direction: Direction | null; score: number; headline: string } | null;
   stopPlan?: { stop: number; structure: number; buffer: number; avoided: string[]; roundStep: number } | null;
@@ -482,6 +482,7 @@ export interface Account {
   tfConfirm: number;
   tfEntry: number;
   topdownStop: 'swing' | 'structure';
+  indiaEntry?: 'market' | 'range';
   drawdownThrottle1Pct: number;
   drawdownThrottle2Pct: number;
   newsGate: boolean;
@@ -711,17 +712,19 @@ export interface StockDetail {
 }
 
 export interface FwdStats { closed: number; open: number; void: number; winRatePct: number | null; avgR: number | null; totalR: number;
-  profitFactor: number | null; maxDrawdownR: number; avgCostR: number | null; since: number | null }
+  profitFactor: number | null; maxDrawdownR: number; avgCostR: number | null; since: number | null;
+  losses?: number; hunted?: number; huntChecked?: number; huntedPct?: number | null; huntedOfClosedPct?: number | null;
+  unfilled?: number; fillRatePct?: number | null }
 export interface FwdTrade { id: number; instrument_id: number; label: string; variant: string; buffer: number; exits: 'target' | 'managed';
   plan_t: number; issued_at: number; direction: Direction; verdict: Verdict; score: number; ref_price: number; entry: number | null;
   entry_t: number | null; stop: number; tp1: number | null; tp2: number | null; target: number; status: string;
   closed_t: number | null; exit: number | null; r_gross: number | null; cost_r: number | null; r_net: number | null;
-  exit_reason?: string | null }
+  exit_reason?: string | null; hunted?: number | null }
 export interface ForwardResult {
   variants: string[]; overall: Record<string, FwdStats>; minTrades: number; enabled: boolean;
   perInstrument: { id: number; label: string; current: string; variants: Record<string, FwdStats>; recommendation: { variant: string | null; reason: string } }[];
   recent: FwdTrade[]; active: FwdTrade[]; probe?: FwdStats;
-  stopCompare?: { swing: FwdStats; wide: FwdStats };
+  stopStyles?: Record<string, FwdStats>; huntedOverall?: Partial<FwdStats>;
 }
 export interface AdaptState {
   t: number | null; enabled: boolean; baseWeights: Record<string, number>; weights: Record<string, number> | null; probeTrades?: number;
@@ -746,7 +749,7 @@ export interface PlanRole {
 export interface OptLeg { action: 'BUY' | 'SELL'; strike: number; kind: 'CE' | 'PE'; premium: number; ltp: number; iv: number;
   delta: number; gamma: number; theta: number; vega: number; oi: number | null }
 export interface OptionAnalysis {
-  symbol: string; verdict: 'TRADE' | 'WAIT' | 'NO TRADE' | 'CHART ONLY' | 'SELL (walled)'; headline: string; lotSize: number; underlyingType: string;
+  symbol: string; verdict: 'TRADE' | 'HOLD' | 'WAIT' | 'NO TRADE' | 'CHART ONLY' | 'SELL (walled)'; headline: string; lotSize: number; underlyingType: string;
   instrumentId: number; spot: number; tokenSet: boolean; chainError: string | null; chainSource: 'nse' | 'upstox' | null; chainTime: string | null; volumeNote: string | null;
   expiry: { t: number; date: string; weekly: boolean; dte: number }; expiries: { t: number; date: string; weekly: boolean; dte: number }[];
   plan: { verdict: Verdict; direction: Direction | null; score: number; headline: string; entry: number | null; stop: number | null;
@@ -773,11 +776,18 @@ export interface IndexBias {
   checks: { key: string; label: string; vote: number | null; weight: number; detail: string }[];
   levels: { name: string; price: number }[];
   plan: { direction: Direction; entry: number; stop: number; stopAt: string; tp1: number; tp1At: string; tp2: number; tp2At: string;
-    rr1: number | null; rr2: number | null; blockedBy: { name: string; price: number } | null } | null;
+    rr1: number | null; rr2: number | null; blockedBy: { name: string; price: number } | null; kind?: string; structure?: number | null } | null;
   day: { vwapIndex: number | null; basis: number; futBuildUp: string | null; vix: number | null; gap: number | null;
     cpr: { p: number; bc: number; tc: number; widthPct: number } | null; openingRange: { h: number; l: number; complete: boolean } | null };
   rule: { biasAt: number; noNewAfter: string; exitBy: string };
+  entryStyle?: 'market' | 'range';
+  entrySetup?: { stage: string; note: string; range: { hi: number; lo: number; since: number; candles: number; state: string } | null; plan: IndexPlan | null };
+  marketPlan?: IndexPlan | null;
+  lock?: { status: string; direction?: string; kind?: string; minutes?: number; progressR?: number; tp1Hit?: boolean; pick?: string | null; reason?: string } | null;
+  fresh?: { bias: string; score: number; plan: IndexPlan | null; headline: string } | null;
 }
+export interface IndexPlan { direction: Direction; kind?: string; entry: number; stop: number; stopAt: string; tp1: number; tp1At: string;
+  tp2: number; tp2At: string; rr1: number | null; rr2: number | null; structure?: number | null }
 export interface BuyCard {
   tag: 'ATM' | 'ITM'; strike: number; kind: 'CE' | 'PE'; label: string; ltp: number; bid: number | null; ask: number | null; iv: number; delta: number;
   entry: number; entryZone: [number, number]; stop: number; tp1: number; tp2: number; rr1: number; rr2: number; riskPerLot: number; lots: number | null;
@@ -799,15 +809,16 @@ export interface OiFlow {
   walled?: { walled: boolean; support: number | null; resistance: number | null; note: string; width?: number; dayMove?: number };
 }
 /** Live forward test of the index-options read: shadow trades graded on real premiums. */
-export interface OptFwdStats { n: number; winRate?: number; avgR?: number; totalR?: number; pnlPerLot?: number }
+export interface OptFwdStats { n: number; winRate?: number; avgR?: number; totalR?: number; pnlPerLot?: number;
+  stopped?: number; hunted?: number; huntChecked?: number; huntedPct?: number | null; pickedOnly?: OptFwdStats }
 export interface OptFwdTrade {
   id: number; symbol: string; expiry: string; side: 'buy' | 'sell'; tag: string; label: string; direction: string | null; opened_t: number;
   entry: number; risk: number; stop_idx: number | null; tp1_idx: number | null; tp2_idx: number | null; lot: number; picked: number;
   score: number | null; status: 'open' | 'closed'; closed_t: number | null; exit: number | null; exit_reason: string | null;
-  half_exit: number | null; pnl_lot: number | null; r: number | null; price_source: string | null;
+  half_exit: number | null; pnl_lot: number | null; r: number | null; price_source: string | null; style?: string | null; hunted?: number | null;
 }
 export interface OptForward {
-  summary: { overall: OptFwdStats; picked: OptFwdStats; groups: Record<string, OptFwdStats>; open: number };
+  summary: { overall: OptFwdStats; picked: OptFwdStats; groups: Record<string, OptFwdStats>; open: number; styles?: Record<string, OptFwdStats> };
   trades: OptFwdTrade[]; running: boolean;
 }
 export interface OptQuote { ltp: number | null; oi: number | null; prevOi: number | null; volume: number | null; ivDec: number | null }

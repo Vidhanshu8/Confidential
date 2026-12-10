@@ -147,7 +147,7 @@ def test_options_endpoint_with_a_chain(monkeypatch):
     monkeypatch.setattr(main.marketdata, "nse_option_chain", lambda sym, d, index: {"records": {
         "underlyingValue": 25000.0, "timestamp": "09-Dec-2026 12:00:00",
         "data": [{"strikePrice": r["strike"], "CE": side(r["ce"]), "PE": side(r["pe"])} for r in rows]}})
-    main.db.kv_set("account", {**main.get_account(), "balance": 500_000, "riskPct": 1.0})
+    main.save_account({**main.get_account(), "balance": 500_000, "riskPct": 1.0})
     j = TestClient(main.app).get("/api/options/NIFTY").json()
     assert j["chain"]["callWall"] == 25500 and j["recommendation"]["legs"][0]["kind"] == "CE"
     assert {c["tag"] for c in j["menu"]["buy"]} == {"ATM", "ITM"} and all(c["kind"] == "CE" for c in j["menu"]["buy"])
@@ -247,7 +247,7 @@ def test_index_setup_forms_locks_and_holds_through_the_endpoint(monkeypatch):
     monkeypatch.setattr(main.marketdata, "nse_option_chain", lambda sym, d, index: {"records": {
         "underlyingValue": 25000.0, "timestamp": "09-Dec-2026 12:00:00",
         "data": [{"strikePrice": r["strike"], "CE": side(r["ce"]), "PE": side(r["pe"])} for r in rows]}})
-    main.db.kv_set("account", {**main.get_account(), "balance": 500_000, "riskPct": 1.0})
+    main.save_account({**main.get_account(), "balance": 500_000, "riskPct": 1.0})
     indialock.clear("NIFTY")
     c = TestClient(main.app)
     clock = {"t": now}

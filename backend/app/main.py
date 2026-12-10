@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
 from . import auth, backfill
-from . import adapt, forward, india, indialock, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
+from . import adapt, forward, india, indialock, ml, notify, nsewatch, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
@@ -98,6 +98,7 @@ def _start_live_feeds():
         if os.environ.get("TSA_OI_POLL", "1") != "0":
             oichain.start(_oi_targets, _oi_fetch,
                           _opt_forward_tick if os.environ.get("TSA_OPT_FORWARD", "1") != "0" else None)
+        nsewatch.start(_nse_ensure, get_account)     # NIFTY 50 + NIFTY BANK stocks: analysed live, alerts on setups
 
 
 @app.on_event("shutdown")
@@ -105,6 +106,24 @@ def _stop_live_feeds():
     feeds.stop()
     orderflow.stop_sampler()
     oichain.stop()
+    nsewatch.stop()
+
+
+def _nse_ensure(sym: str) -> dict:
+    """An NSE stock as a live 1m instrument (the same one its options page uses)."""
+    return _opt_underlying(_opt_meta(sym), sym)
+
+
+@app.get("/api/nsewatch")
+def nsewatch_status():
+    return nsewatch.status()
+
+
+@app.post("/api/nsewatch/sync")
+def nsewatch_sync():
+    """Apply the on/off switch and load any missing stocks now (in the background)."""
+    threading.Thread(target=nsewatch.sync, args=(_nse_ensure, get_account), daemon=True).start()
+    return nsewatch.status()
 
 
 BOOK_MAX_AGE_MS = 120_000
@@ -204,6 +223,13 @@ class AccountModel(BaseModel):
     tfEntry: int = Field(60, ge=60, le=900)
     topdownStop: Literal["swing", "structure"] = "swing"  # swing: under the 1m pullback; structure: beyond the 15m extreme
     indiaEntry: Literal["market", "range"] = "market"  # India index options: market entry, or range sweep / breakout retest
+    optionsIntraday: bool = True                # terminal option trades are closed at 15:15 IST
+    nseWatch: bool = True                       # keep analysing the NIFTY 50 + NIFTY BANK stocks live
+    tgEnabled: bool = True                      # phone alerts through Telegram (when the bot is set up)
+    tgChart: bool = True                        # crypto / forex / metals / stocks setups
+    tgIndia: bool = True                        # India index-options calls
+    tgConsider: bool = True                     # also CONSIDER setups (else TAKE only)
+    tgExits: bool = True                        # setup ends: target, stop, exit, invalidated
     newsGate: bool = True                       # block sizing around high-impact releases
     newsBeforeMin: int = Field(30, ge=0, le=720)
     newsAfterMin: int = Field(15, ge=0, le=720)
@@ -274,11 +300,193 @@ def current_settings() -> Settings:
 NEWS_DEFAULTS = {"newsGate": True, "newsBeforeMin": 30, "newsAfterMin": 15, "forwardTest": True, "exitStyle": "managed",
                  "adaptive": True, "planMinTfSec": 300, "confirmCandles": 2,
                  "engine": "topdown", "tfBias": 14400, "tfLevels": 900, "tfConfirm": 300, "tfEntry": 60,
-                 "topdownStop": "swing", "indiaEntry": "market"}
+                 "topdownStop": "swing", "indiaEntry": "market", "optionsIntraday": True,
+                 "nseWatch": True, "tgEnabled": True, "tgChart": True, "tgIndia": True, "tgConsider": True, "tgExits": True}
 
 
-def get_account() -> dict:
-    return {**ACCOUNT_DEFAULTS, **RULE_DEFAULTS, **GUARD_DEFAULTS, **NEWS_DEFAULTS, **(db.kv_get("account") or {})}
+# One account per currency (USD for crypto, metals, forex and US markets; INR for Indian stocks, indices and options):
+# its own balance, peak, leverage and risk %, so P&L in different currencies never mixes. Everything else (risk rules,
+# engine, minimum R:R ...) is shared. kv "account" keeps the shared settings and the default currency.
+SUB_KEYS = ("balance", "peakBalance", "leverage", "riskPct")
+CURRENCIES = ("USD", "INR")
+
+
+def accounts() -> dict:
+    a = db.kv_get("accounts")
+    if a is None:     # first run after the split: the single account becomes the one in its currency
+        base = {**ACCOUNT_DEFAULTS, **(db.kv_get("account") or {})}
+        ccy = (base.get("currency") or "USD").upper()
+        a = {ccy: {k: base.get(k) for k in SUB_KEYS}} if float(base.get("balance") or 0) > 0 else {}
+        db.kv_set("accounts", a)
+    return a
+
+
+def set_sub(ccy: str, **fields) -> dict:
+    a = accounts()
+    sub = {**a.get(ccy.upper(), {}), **{k: v for k, v in fields.items() if k in SUB_KEYS and v is not None}}
+    sub["peakBalance"] = max(float(sub.get("peakBalance") or 0), float(sub.get("balance") or 0))
+    a[ccy.upper()] = sub
+    db.kv_set("accounts", a)
+    return sub
+
+
+def get_account(ccy: Optional[str] = None) -> dict:
+    """Shared settings + the account in ccy (default: the default currency). No account in ccy = balance 0."""
+    acc = {**ACCOUNT_DEFAULTS, **RULE_DEFAULTS, **GUARD_DEFAULTS, **NEWS_DEFAULTS, **(db.kv_get("account") or {})}
+    c = (ccy or acc.get("currency") or "USD").upper()
+    sub = accounts().get(c)
+    if sub:
+        acc.update({k: v for k, v in sub.items() if v is not None})
+    elif ccy:
+        acc.update(balance=0.0, peakBalance=0.0)
+    acc["currency"] = c
+    return acc
+
+
+def ml_kind(instrument_id: int) -> str:
+    """The market a shadow trade was on, as the filter model sees it."""
+    inst = db.get_instrument(instrument_id)
+    if not inst:
+        return "other"
+    k = market_kind(inst_text(inst), spec_of(inst))
+    return "india" if k.startswith("india") else k
+
+
+def ml_chart_view(inst: dict, p: dict) -> Optional[dict]:
+    if not p or not p.get("direction") or p.get("entry") is None or p.get("stop") is None:
+        return None
+    risk = abs(p["entry"] - p["stop"])
+    rr = abs((p.get("target") or p["entry"]) - p["entry"]) / risk if risk else None
+    f = ml.chart_features({c["key"]: c["ok"] for c in p.get("checks") or []}, p.get("score"), rr, now_ms(),
+                          ml_kind(inst["id"]), p["direction"])
+    return ml.panel("chart", f, lambda: ml.chart_rows(ml_kind))
+
+
+# ---------- phone alerts (Telegram): new setups and their ends, once each. Never blocks the analysis.
+def notify_plan(inst: dict, p: dict) -> None:
+    try:
+        acc = get_account()
+        if not acc.get("tgEnabled", True) or not notify.configured():
+            return
+        lk = p.get("lock") or {}
+        ok_verdicts = ("TAKE", "CONSIDER") if acc.get("tgConsider", True) else ("TAKE",)
+        if lk.get("status") == "new" and p.get("verdict") in ok_verdicts and p.get("direction") and acc.get("tgChart", True):
+            sym = nsewatch.symbol_of(spec_of(inst))
+            notify.once(f"setup:{inst['id']}:{lk.get('since')}:{p['direction']}",
+                        notify.chart_setup(sym + " (NSE)" if sym else inst["label"], p, plan_size(inst, p),
+                                           ml_chart_view(inst, p),
+                                           paper.record_for(db.paper_list(status="closed", limit=2000), setup_name(p)),
+                                           _stock_option_lines(sym) if sym else None))
+        elif lk.get("status") in notify.ENDS and lk.get("status") not in ("new", "active") and acc.get("tgExits", True):
+            notify.once(f"end:{inst['id']}:{lk['status']}:{lk.get('direction')}:{lk.get('reason')}",
+                        notify.setup_end(inst["label"], lk))
+    except Exception as e:      # an alert must never break the analysis
+        print(f"telegram alert error ({inst.get('label')}): {e}")
+
+
+def _stock_option_lines(sym: str) -> list[str]:
+    """The option to buy for a stock setup, from its live chain (best effort: an empty list if the chain fails)."""
+    try:
+        a = options_analysis(sym)
+    except Exception:
+        return []
+    m = a.get("menu") or {}
+    pick = m.get("pick") or {}
+    cards = [c for c in m.get("buy") or [] if c.get("label") == pick.get("label")] or (m.get("buy") or [])[:1]
+    out = [f"<b>Option ({notify.e(a['expiry']['date'])}, lot {a.get('lotSize')})</b>"]
+    for c in cards:
+        out.append(f"BUY {notify.e(sym)} {notify.e(c['label'])} ({notify.e(c['tag'])}): ₹{notify.f(c['entryZone'][0])}–"
+                   f"{notify.f(c['entryZone'][1])} · SL ₹{notify.f(c['stop'])} · T1 ₹{notify.f(c['tp1'])} / "
+                   f"T2 ₹{notify.f(c['tp2'])} · {c['rr2']:.1f}R · {c.get('lots') or '–'} lot(s)"
+                   + ("" if c.get("liquid", True) else f" ▲ {notify.e(c.get('illiquid'))}"))
+    if pick.get("why"):
+        out.append(f"Why this strike: {notify.e(pick['why'])}")
+    return out if len(out) > 1 else []
+
+
+def notify_india(a: dict) -> None:
+    try:
+        acc = get_account()
+        ib = a.get("indexBias")
+        if not ib or not acc.get("tgEnabled", True) or not acc.get("tgIndia", True) or not notify.configured():
+            return
+        ip, lk = ib.get("plan") or {}, ib.get("lock") or {}
+        day = datetime.now(opt.IST).strftime("%Y-%m-%d")
+        if a["verdict"] == "TRADE" and ip.get("direction"):
+            notify.once(f"india:{a['symbol']}:{day}:{ip['direction']}:{round(ip.get('entry') or 0)}:{round(ip.get('stop') or 0)}",
+                        notify.india_trade(a))
+        elif a["verdict"] == "SELL (walled)":
+            w = (a.get("flow") or {}).get("walled") or {}
+            notify.once(f"india-sell:{a['symbol']}:{day}:{w.get('support')}:{w.get('resistance')}", notify.india_trade(a))
+        elif lk.get("status") in notify.ENDS and lk.get("status") not in ("new", "active") and acc.get("tgExits", True):
+            notify.once(f"india-end:{a['symbol']}:{day}:{lk['status']}:{lk.get('direction')}:{lk.get('reason')}",
+                        notify.setup_end(f"{a['symbol']} options", lk))
+    except Exception as e:
+        print(f"telegram alert error ({a.get('symbol')}): {e}")
+
+
+@app.get("/api/telegram")
+def telegram_status():
+    return notify.status()
+
+
+@app.post("/api/telegram/link")
+def telegram_link():
+    try:
+        return notify.link()
+    except Exception as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/telegram/test")
+def telegram_test():
+    try:
+        notify.send_now("🔔 Test alert from <b>Trade Signal Assistant</b>. Setups will look like the next message.")
+        demo = {"direction": "LONG", "verdict": "TAKE", "score": 78, "whyHeadline": "Example only: not a live setup.",
+                "entry": 100.0, "stop": 99.0, "tp1": 102.0, "tp2": 104.0, "rr": 4.0,
+                "checks": [{"label": "4h bias bullish", "ok": True}, {"label": "15m POI tapped", "ok": True},
+                           {"label": "5m break of structure", "ok": True}], "warnings": []}
+        notify.send_now(notify.chart_setup("EXAMPLE", demo, None, None, None))
+    except Exception as e:
+        raise HTTPException(422, str(e))
+    return notify.status()
+
+
+def save_account(acc: dict) -> dict:
+    """Store a full account dict: balance / peak / leverage / risk % in its currency's account, the rest shared."""
+    ccy = (acc.get("currency") or get_account()["currency"]).upper()
+    a = accounts()
+    a[ccy] = {**a.get(ccy, {}), **{k: acc[k] for k in SUB_KEYS if acc.get(k) is not None}}
+    db.kv_set("accounts", a)
+    db.kv_set("account", {**{k: v for k, v in acc.items() if k not in SUB_KEYS}, "currency": ccy})
+    return get_account(ccy)
+
+
+def ccy_of(inst: Optional[dict]) -> str:
+    """The account a market's trades belong to: INR for Indian markets, USD for the rest."""
+    if not inst:
+        return (get_account().get("currency") or "USD").upper()
+    return "INR" if market_kind(inst_text(inst), spec_of(inst)).startswith("india") else "USD"
+
+
+def trade_ccy(t: dict, insts: Optional[dict] = None) -> str:
+    if t.get("ccy"):
+        return t["ccy"]
+    if t.get("opt"):
+        return "INR"
+    iid = t.get("instrument_id")
+    inst = (insts or {}).get(iid) if insts is not None else (db.get_instrument(iid) if iid else None)
+    return ccy_of(inst)
+
+
+def trades_in(ccy: str) -> list[dict]:
+    insts = {i["id"]: i for i in db.list_instruments()}
+    return [t for t in all_trades() if trade_ccy(t, insts) == ccy]
+
+
+def desk_for(ccy: Optional[str] = None) -> dict:
+    acc = get_account(ccy)
+    return desk_status(acc, trades_in(acc["currency"]))
 
 
 def news_for(inst: dict, acc: Optional[dict] = None) -> dict:
@@ -624,6 +832,8 @@ def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
                            style_exits=adapt.parse(effective_variant(inst["id"], acc))[1])
         if res["closed"]:  # new live evidence: learn from it straight away
             adapt.update(current_variant, base_weights())
+        if res["opened"] or res["closed"]:   # the filter model scores new shadow trades as they open (display only)
+            ml.score_open("chart", ml.chart_rows(ml_kind), lambda i, p_: db.fwd_update(i, ml_p=p_))
     except Exception as e:  # the forward test must never break live analysis
         print(f"forward test error ({inst['label']}): {e}")
 
@@ -670,6 +880,7 @@ def _refresh(instrument_id: int, with_plan: bool = True) -> dict:
         grade_paper(inst, candles)
         p = stable_view(inst, candles, p, commit=True)   # ... the confirmed, locked view is what you see
         db.update_plan_summary(instrument_id, p)
+        notify_plan(inst, p)
         out["plan"] = p
     return out
 
@@ -758,6 +969,10 @@ def ingest(req: IngestRequest):
                                              "fresh", "killZone")},
         "scoreRule": {"take": TAKE_SCORE, "consider": CONSIDER_SCORE},
         "size": plan_size(inst, p) if p else None,
+        # your own closed terminal trades on this kind of setup, shown next to the signal
+        "filter": ml_chart_view(inst, p) if p and p.get("verdict") in ("TAKE", "CONSIDER") else None,
+        "yourRecord": paper.record_for(db.paper_list(status="closed", limit=2000), setup_name(p))
+        if p and p.get("verdict") in ("TAKE", "CONSIDER") else None,
     }
 
 
@@ -814,7 +1029,7 @@ def plan_size(inst: dict, p: dict) -> Optional[dict]:
     out["blockers"] = (res.get("blockers") or [])[:3]
     out["preview"] = not live
     out["notes"] = ((res.get("warnings") or []) + (res.get("notes") or []))[:4]
-    acc = get_account()
+    acc = get_account(ccy_of(inst))
     out["currency"] = acc.get("currency")
     out["minRR"] = float(acc.get("minRR") or 3)
     spec = spec_of(inst)
@@ -1024,50 +1239,53 @@ def put_settings(body: SettingsModel):
 
 
 @app.get("/api/account")
-def account():
-    return {"account": get_account(), "presets": RISK_PRESETS, "emotions": {k: v[2] for k, v in EMOTIONS.items()}}
+def account(currency: Optional[str] = None):
+    """Shared settings + the account in currency (default: the default currency), and the list of accounts."""
+    return {"account": get_account(currency.upper() if currency else None), "presets": RISK_PRESETS,
+            "emotions": {k: v[2] for k, v in EMOTIONS.items()},
+            "accounts": [{"currency": c, **{k: get_account(c).get(k) for k in SUB_KEYS}} for c in accounts()]}
 
 
 @app.put("/api/account")
 def put_account(body: AccountModel):
-    prev = get_account()
     data = body.model_dump()
-    # Manual balance edits keep the peak (so drawdown throttling still applies); reset via /api/account/reset-peak.
-    data["peakBalance"] = max(float(prev.get("peakBalance") or 0), data["balance"])
-    db.kv_set("account", data)
+    data["currency"] = (data.get("currency") or "USD").upper()
+    # Balance, leverage and risk % belong to the account in that currency; manual balance edits keep its peak (so
+    # drawdown throttling still applies); reset via /api/account/reset-peak.
+    set_sub(data["currency"], **{k: data[k] for k in SUB_KEYS if k in data})
+    db.kv_set("account", {k: v for k, v in data.items() if k not in SUB_KEYS})
     return get_account()
 
 
 @app.post("/api/account/reset-peak")
-def reset_peak():
-    acc = get_account()
-    acc["peakBalance"] = acc["balance"]
-    db.kv_set("account", acc)
-    return acc
+def reset_peak(currency: Optional[str] = None):
+    acc = get_account(currency.upper() if currency else None)
+    set_sub(acc["currency"], peakBalance=0.0, balance=acc["balance"])
+    return get_account(acc["currency"])
 
 
 @app.get("/api/account/outlook")
-def outlook():
-    acc = get_account()
+def outlook(currency: Optional[str] = None):
+    acc = get_account(currency.upper() if currency else None)
     st = journal_stats([{**p, "r": p["r"]} for p in db.get_plans() if p["status"] != "open"])
     ts = trader_stats(db.get_trades())
     measured = ts["overall"]
     win = measured["winRatePct"] if measured and measured["trades"] >= 20 else None
     avg_r = measured["avgR"] if measured and measured["trades"] >= 20 else None
-    return {"outlook": account_outlook(acc, win, avg_r), "modelStats": st, "desk": desk_status(acc, db.get_trades())}
+    return {"outlook": account_outlook(acc, win, avg_r), "modelStats": st, "desk": desk_for(acc["currency"])}
 
 
 # ---------- risk desk, sizing & pre-trade gate ----------
 @app.get("/api/risk")
-def risk_status():
-    return desk_status(get_account(), db.get_trades())
+def risk_status(currency: Optional[str] = None):
+    return desk_for(currency.upper() if currency else None)
 
 
 @app.post("/api/position-size")
 def size(req: SizeRequest):
-    acc = get_account()
     inst = db.get_instrument(req.instrumentId) if req.instrumentId else None
-    trades = db.get_trades()
+    acc = get_account(ccy_of(inst) if inst else None)
+    trades = trades_in(acc["currency"])
     desk = desk_status(acc, trades)
     gate_reasons = list(desk["reasons"]) if not desk["canTrade"] else []
     closed = sorted((t for t in trades if t["status"] == "closed" and t["closed_t"]), key=lambda t: t["closed_t"])
@@ -1147,7 +1365,7 @@ def plan_journal(instrumentId: Optional[int] = None):
 @app.get("/api/trades")
 def list_trades():
     rows = db.get_trades()
-    return {"trades": rows, "stats": trader_stats(rows), "desk": desk_status(get_account(), rows),
+    return {"trades": rows, "stats": trader_stats(rows), "desk": desk_for(),
             "emotions": list(EMOTIONS)}
 
 
@@ -1178,8 +1396,8 @@ def close_trade(trade_id: int, body: TradeClose):
     if tr["status"] != "open":
         raise HTTPException(409, "Trade already closed")
     d = 1 if tr["direction"] == "LONG" else -1
-    acc = get_account()
     inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
+    acc = get_account(ccy_of(inst) if inst else None)
     fee_pct = fee_of(inst, acc) / 100
     gross = (body.exit - tr["entry"]) * d * tr["qty"] * tr["multiplier"]
     fees = (tr["entry"] + body.exit) * tr["qty"] * tr["multiplier"] * fee_pct
@@ -1190,11 +1408,8 @@ def close_trade(trade_id: int, body: TradeClose):
         "emotion_after": body.emotionAfter, "mistakes": body.mistakes, "lessons": body.lessons,
         "followed_plan": None if body.followedPlan is None else int(body.followedPlan),
     })
-    # realised P&L flows into the account balance and the drawdown tracker
-    if acc.get("balance"):
-        acc["balance"] = round(float(acc["balance"]) + pnl, 8)
-        acc["peakBalance"] = max(float(acc.get("peakBalance") or 0), acc["balance"])
-        db.kv_set("account", acc)
+    # realised P&L flows into the balance and the drawdown tracker of the account in the trade's currency
+    paper.apply_balance(pnl, acc["currency"])
     return db.get_trade(trade_id)
 
 
@@ -1366,16 +1581,31 @@ def invest_delete(symbol: str):
     return {"ok": True}
 
 
-# ---------- paper trades: the extension's trade terminal (live P&L, exit, journal -> learning). No orders, no balance.
+# ---------- the trade terminal: every market, live P&L, the account balance, journal -> learning. No orders.
+class OptLeg(BaseModel):
+    symbol: str = Field(min_length=1, max_length=40)       # NIFTY, BANKNIFTY, RELIANCE ...
+    expiry: Optional[str] = Field(None, max_length=10)     # YYYY-MM-DD; default the nearest
+    strike: float = Field(gt=0)
+    kind: Literal["CE", "PE"]
+
+
 class PaperOpen(BaseModel):
-    instrumentId: int
-    direction: Literal["LONG", "SHORT"]
+    instrumentId: Optional[int] = None              # a chart instrument (crypto, forex, stocks, indices)
+    option: Optional[OptLeg] = None                 # or an Indian option (premium prices)
+    direction: Literal["LONG", "SHORT"]             # for an option: LONG = you bought it, SHORT = you sold it
     entry: float = Field(gt=0)
     stop: float = Field(gt=0)
     target: Optional[float] = Field(None, gt=0)
     qty: Optional[float] = Field(None, gt=0)       # units (oz, coins, shares); or give lots
     lots: Optional[float] = Field(None, gt=0)
+    margin: Optional[float] = Field(None, gt=0)    # what your broker blocked, if you know it
     notes: Optional[str] = Field(None, max_length=1000)
+
+    @model_validator(mode="after")
+    def one_market(self):
+        if (self.instrumentId is None) == (self.option is None):
+            raise ValueError("Give either instrumentId (a chart) or option (an Indian option), not both.")
+        return self
 
 
 class PaperClose(BaseModel):
@@ -1390,6 +1620,52 @@ def mark_price(inst: dict) -> Optional[float]:
     return px
 
 
+def setup_name(p: dict) -> Optional[str]:
+    """A stable name for the kind of setup a plan is, so your results can be grouped by it."""
+    if not p or not p.get("direction"):
+        return None
+    if p.get("engine") == "topdown":
+        k = (p.get("poi") or {}).get("kind")
+        return f"top-down {k}" if k else "top-down"
+    return p.get("engine") or "classic"
+
+
+_opt_live: dict = {}     # (symbol, expiry) -> (t, raw chain rows): a live read for open option trades, 30 s
+
+
+def _opt_rows(sym: str, expiry: str) -> Optional[list[dict]]:
+    key = (sym, expiry)
+    hit = _opt_live.get(key)
+    if hit and now_ms() - hit[0] < 30_000:
+        return hit[1]
+    try:
+        meta = _opt_meta(sym)
+        ex = next((e for e in meta["expiries"] if e["date"] == expiry), None)
+        if not ex:
+            return None
+        rows, spot, _ts, src = _fetch_chain(sym, meta, ex)
+    except Exception:
+        return hit[1] if hit else None
+    _opt_live[key] = (now_ms(), rows)
+    if oichain.market_open(now_ms()) and spot:
+        oichain.store(sym, expiry, now_ms(), spot, src, rows)    # also a data point for the OI flow and the grading
+    return rows
+
+
+def opt_mark(o: dict) -> Optional[float]:
+    rows = _opt_rows(o["symbol"], o["expiry"])
+    r = next((r for r in rows or [] if r.get("strike") == o["strike"]), None)
+    side = r and r.get("ce" if o["kind"] == "CE" else "pe")
+    return float(side["ltp"]) if side and side.get("ltp") else None
+
+
+def _close_terminal(tr: dict, px: float, reason: str, t: int, mfe: Optional[float] = None, mae: Optional[float] = None):
+    out = paper.close({**tr, **({"mfe_r": mfe, "mae_r": mae} if mfe is not None else {})}, px, reason, t)
+    if not paper.is_opt(tr):
+        adapt.update(current_variant, base_weights())
+    return out
+
+
 def grade_paper(inst: dict, candles: list[dict]) -> None:
     for tr in db.paper_list(inst["id"], "open"):
         g = paper.grade(tr, candles, inst["candle_sec"], now_ms())
@@ -1397,58 +1673,211 @@ def grade_paper(inst: dict, candles: list[dict]) -> None:
             continue
         db.paper_update(tr["id"], mfe_r=g["mfe_r"], mae_r=g["mae_r"])
         if g.get("close") is not None:
-            paper.close({**tr, "mfe_r": g["mfe_r"], "mae_r": g["mae_r"]}, g["close"], g["reason"], g["t"])
-            adapt.update(current_variant, base_weights())
+            _close_terminal(tr, g["close"], g["reason"], g["t"], g["mfe_r"], g["mae_r"])
+
+
+def grade_paper_options(sym: Optional[str] = None, live_px: bool = False) -> None:
+    """Option trades: stop / target / 15:15 on the stored chain snapshots (and a live read when live_px)."""
+    intraday = bool(get_account().get("optionsIntraday", True))
+    for tr in db.paper_list(status="open"):
+        o = tr.get("opt")
+        if not o or (sym and o["symbol"] != sym):
+            continue
+        prices = paper.snap_prices(db.oi_snaps(o["symbol"], o["expiry"], tr["opened_t"]), o["strike"], o["kind"])
+        if live_px and (px := opt_mark(o)) is not None:
+            prices.append((now_ms(), px))
+        g = paper.grade_option(tr, prices, now_ms(), intraday)
+        if not g:
+            continue
+        db.paper_update(tr["id"], mfe_r=g["mfe_r"], mae_r=g["mae_r"], last_px=g.get("last"))
+        if g.get("close") is not None:
+            _close_terminal(tr, g["close"], g["reason"], g["t"], g["mfe_r"], g["mae_r"])
+
+
+def fill_shadows(rows: list[dict]) -> None:
+    """Store the forward test's R for the same setup next to each closed trade (once that shadow trade has closed)."""
+    for r in rows:
+        if r["status"] != "closed" or r.get("shadow_r") is not None or r.get("with_plan") != 1:
+            continue
+        o = r.get("opt")
+        if o:
+            sr = db.shadow_opt(o["symbol"], f"{o['strike']:g} {o['kind']}", r["opened_t"]) if r["direction"] == "LONG" else None
+        elif r.get("instrument_id") and r.get("plan_t"):
+            sr = db.shadow_spot(r["instrument_id"], r["plan_t"], current_variant(r["instrument_id"]))
+        else:
+            sr = None
+        if sr is not None:
+            db.paper_update(r["id"], shadow_r=sr)
+            r["shadow_r"] = sr
 
 
 def _paper_view(tr: dict, inst: Optional[dict]) -> dict:
     out = dict(tr)
-    if tr["status"] == "open" and inst:
-        px = mark_price(inst)
+    if tr["status"] == "open":
+        px = (opt_mark(tr["opt"]) or tr.get("last_px")) if tr.get("opt") else (mark_price(inst) if inst else None)
         if px is not None:
             out.update(mark=px, live=paper.pnl(tr, px))
+        out["slipR"] = paper.slip_r(tr)
     return out
+
+
+def all_trades() -> list[dict]:
+    """Journal trades plus the terminal's: the risk desk counts both (daily loss, open risk, streaks, tilt)."""
+    return sorted(db.get_trades() + db.paper_list(limit=5000), key=lambda t: -t["opened_t"])
+
+
+DESK_KEYS = ("canTrade", "level", "reasons", "effectiveRiskPct", "todayPnl", "todayTrades", "remainingDailyLoss",
+             "drawdownPct", "consecutiveLosses")
+
+
+def _terminal(rows: list[dict], insts: dict) -> dict:
+    """Open trades with live P&L, and per currency account: balance, equity, margin and its risk desk."""
+    open_ = [{**_paper_view(r, insts.get(r["instrument_id"])), "ccy": trade_ccy(r, insts)} for r in rows if r["status"] == "open"]
+    have = set(accounts()) | {r["ccy"] for r in open_}
+    out = []
+    for c in [x for x in CURRENCIES if x in have] + sorted(have - set(CURRENCIES)):
+        acc = get_account(c)
+        desk = desk_status(acc, trades_in(c))
+        out.append({**paper.account_view(acc, [r for r in open_ if r["ccy"] == c]),
+                    "desk": {k: desk[k] for k in DESK_KEYS}})
+    return {"open": open_, "accounts": out}
+
+
+def _acct_of(term: dict, ccy: str) -> dict:
+    return next((a for a in term["accounts"] if a["currency"] == ccy),
+                {**paper.account_view(get_account(ccy), []), "desk": {k: None for k in DESK_KEYS} | {"canTrade": True, "reasons": [], "effectiveRiskPct": get_account(ccy)["riskPct"]}})
+
+
+def _option_signal(o: OptLeg, direction: str) -> dict:
+    """What the options read said for this contract when you took it (best effort: no chain, no signal)."""
+    try:
+        a = options_analysis(o.symbol, o.expiry)
+    except Exception:
+        return {}
+    label = f"{o.strike:g} {o.kind}"
+    card = next((c for c in (a.get("menu") or {}).get("buy") or [] if c["label"] == label), None)
+    ib = a.get("indexBias") or {}
+    if ib:
+        kind = ((ib.get("lock") or {}).get("kind") if (ib.get("lock") or {}).get("status") in ("new", "active")
+                else None) or (ib.get("plan") or {}).get("kind") or "market"
+        setup = f"index option {kind}"
+    else:
+        setup = "stock option " + (setup_name(a.get("plan") or {}) or "").strip() if a.get("plan") else "stock option"
+    v = a.get("verdict") or ""
+    with_plan = (1 if card and v in ("TRADE", "HOLD") else 0) if direction == "LONG" else (1 if v.startswith("SELL") else 0)
+    if direction == "SHORT" and with_plan:
+        setup = "index option walled sell" if ib else "stock option sell"
+    # without a live call the card is only a preview priced at a far-off entry: no signal to compare your fill with
+    return {"a": a, "card": card if with_plan and direction == "LONG" else None, "setup": setup.strip() if with_plan else None,
+            "verdict": v, "with_plan": with_plan,
+            "checks": [{"key": c["key"], "vote": c.get("vote")} for c in ib.get("checks") or []] or None}
 
 
 @app.post("/api/paper")
 def paper_open(req: PaperOpen):
-    inst = _require(req.instrumentId)
     d = 1 if req.direction == "LONG" else -1
     if (req.entry - req.stop) * d <= 0:
         raise HTTPException(422, "The stop-loss must be below entry for a buy and above entry for a sell.")
     if req.target is not None and (req.target - req.entry) * d <= 0:
         raise HTTPException(422, "The target must be above entry for a buy and below entry for a sell.")
-    spec = spec_of(inst)
-    hint = contract_hint(inst, spec)
-    unit = (hint or {}).get("units") or float(spec.get("lotSize") or 1)
-    qty = req.qty or ((req.lots or 0) * unit)
-    if not qty:
-        raise HTTPException(422, "Give the size: lots or units.")
-    mult = float(spec.get("multiplier") or 1)
-    candles = load_candles(inst["id"])
-    p = stable_view(inst, candles, make_plan(inst, candles), commit=False) if candles else {}
-    acc = get_account()
-    tid = db.paper_add({
-        "instrument_id": inst["id"], "label": inst["label"], "direction": req.direction, "opened_t": now_ms(),
-        "entry": req.entry, "stop": req.stop, "target": req.target, "qty": qty, "multiplier": mult,
-        "lots": qty / unit, "lot_units": unit, "risk_amount": abs(req.entry - req.stop) * qty * mult,
-        "fee_pct": fee_of(inst, acc), "plan_verdict": p.get("verdict"), "plan_direction": p.get("direction"),
-        "plan_score": p.get("score"), "plan_t": p.get("t"),
-        "checks": {c["key"]: c["ok"] for c in p.get("checks") or []} or None,
-        "patterns": [{k: x.get(k) for k in ("name", "tf", "status", "dir")} for x in p.get("patterns") or []][:6] or None,
-        "with_plan": (1 if p.get("verdict") in ("TAKE", "CONSIDER") and p.get("direction") == req.direction else 0)
-        if p.get("direction") else None,
-        "notes": req.notes,
-    })
-    return _paper_view(db.paper_get(tid), inst)
+    ccy = "INR" if req.option else ccy_of(db.get_instrument(req.instrumentId))
+    acc = get_account(ccy)
+    lev = float(acc.get("leverage") or 1)
+    warnings: list[str] = []
+    if req.option:
+        o = req.option
+        sym = o.symbol.strip().upper()
+        meta = _opt_meta(sym)
+        ex = next((e for e in meta["expiries"] if e["date"] == o.expiry), None) if o.expiry else meta["expiries"][0]
+        if not ex:
+            raise HTTPException(422, f"{sym} has no expiry on {o.expiry}.")
+        lot = float(meta["lotSize"])
+        qty = req.qty or ((req.lots or 0) * lot)
+        if not qty:
+            raise HTTPException(422, "Give the size: lots or quantity.")
+        sig = _option_signal(OptLeg(symbol=sym, expiry=ex["date"], strike=o.strike, kind=o.kind), req.direction)
+        a, card = sig.get("a") or {}, sig.get("card")
+        try:
+            inst_id = _opt_underlying(meta, sym)["id"]
+        except Exception:
+            inst_id = None
+        opt_d = {"symbol": sym, "expiry": ex["date"], "expiryMs": ex["t"], "strike": o.strike, "kind": o.kind,
+                 "lot": lot, "underlyingType": meta["underlyingType"], "spot": a.get("spot")}
+        margin, note = paper.margin_for(req.direction, req.entry, qty, 1.0, lev, opt_d, a.get("spot"), req.margin)
+        row = {"instrument_id": inst_id, "label": f"{sym} {o.strike:g} {o.kind} {ex['date'][5:]}", "opt": opt_d,
+               "multiplier": 1.0, "lots": qty / lot, "lot_units": lot, "fee_pct": 0.0,
+               "plan_verdict": sig.get("verdict"), "plan_direction": "LONG" if card else None,
+               "plan_score": (a.get("indexBias") or {}).get("score"), "checks": None, "setup": sig.get("setup"),
+               "plan_entry": card["entry"] if card and req.direction == "LONG" else None,
+               "plan_stop": card["stop"] if card and req.direction == "LONG" else None,
+               "with_plan": sig.get("with_plan") if sig else None}
+    else:
+        inst = _require(req.instrumentId)
+        spec = spec_of(inst)
+        hint = contract_hint(inst, spec)
+        unit = (hint or {}).get("units") or float(spec.get("lotSize") or 1)
+        qty = req.qty or ((req.lots or 0) * unit)
+        if not qty:
+            raise HTTPException(422, "Give the size: lots or units.")
+        mult = float(spec.get("multiplier") or 1)
+        candles = load_candles(inst["id"])
+        p = stable_view(inst, candles, make_plan(inst, candles), commit=False) if candles else {}
+        live_ = p.get("verdict") in ("TAKE", "CONSIDER")
+        margin, note = paper.margin_for(req.direction, req.entry, qty, mult, lev, None, None, req.margin)
+        row = {"instrument_id": inst["id"], "label": inst["label"], "multiplier": mult, "lots": qty / unit,
+               "lot_units": unit, "fee_pct": fee_of(inst, acc), "plan_verdict": p.get("verdict"),
+               "plan_direction": p.get("direction"), "plan_score": p.get("score"), "plan_t": p.get("t"),
+               "checks": {c["key"]: c["ok"] for c in p.get("checks") or []} or None,
+               "patterns": [{k: x.get(k) for k in ("name", "tf", "status", "dir")} for x in p.get("patterns") or []][:6] or None,
+               "with_plan": (1 if live_ and p.get("direction") == req.direction else 0) if p.get("direction") else None,
+               "setup": setup_name(p) if live_ and p.get("direction") == req.direction else None,
+               "plan_entry": p.get("entry") if live_ else None, "plan_stop": p.get("stop") if live_ else None}
+    if note:
+        warnings.append(note)
+    # The account: margin against free margin (refused, as a broker would), and the risk desk's rules (recorded).
+    rows = db.paper_list(limit=5000)
+    insts = {i["id"]: i for i in db.list_instruments()}
+    term = _terminal(rows, insts)
+    risk_amt = abs(req.entry - req.stop) * qty * row["multiplier"]
+    av = _acct_of(term, ccy)
+    if av["balance"] > 0:
+        if margin > av["freeMargin"] + 1e-9:
+            raise HTTPException(422, f"Not enough free margin: this trade needs {margin:,.2f} {av['currency']}, "
+                                     f"{max(0.0, av['freeMargin']):,.2f} is free (equity {av['equity']:,.2f}, "
+                                     f"{av['marginUsed']:,.2f} in use, leverage 1:{av['leverage']:g}).")
+        risk_pct = 100 * risk_amt / av["balance"]
+    else:
+        risk_pct = None
+        warnings.append(f"Set your {ccy} account balance so the terminal can track margin, P&L and the risk rules "
+                        "for this trade.")
+    breaks = list(av["desk"]["reasons"]) if not av["desk"]["canTrade"] else []
+    allowed_pct = float(av["desk"]["effectiveRiskPct"] or acc["riskPct"])
+    if risk_pct is not None and risk_pct > allowed_pct * 1.05:
+        breaks.append(f"Risk {risk_pct:.2f}% of the account is above your {allowed_pct:.2f}% per trade.")
+    if row.get("with_plan") == 0:
+        warnings.append("This trade is not the engine's setup: it is recorded as against the engine.")
+    tid = db.paper_add({**row, "direction": req.direction, "opened_t": now_ms(), "entry": req.entry,
+                        "stop": req.stop, "target": req.target, "qty": qty, "risk_amount": risk_amt,
+                        "margin": margin, "rule_breaks": breaks or None, "notes": req.notes, "ccy": ccy})
+    out = _paper_view(db.paper_get(tid), insts.get(row["instrument_id"]))
+    return {**out, "warnings": warnings + [f"Rule broken: {b}" for b in breaks],
+            "record": paper.record_for(rows, row.get("setup"))}
 
 
 @app.get("/api/paper")
-def paper_list(instrumentId: Optional[int] = None):
-    rows = db.paper_list(instrumentId)
+def paper_list(instrumentId: Optional[int] = None, setup: Optional[str] = None):
+    """The terminal: open trades with live P&L, the account (balance, equity, margin), the risk desk, results."""
+    grade_paper_options(live_px=True)
+    rows = db.paper_list(limit=5000)
+    fill_shadows(rows)
     insts = {i["id"]: i for i in db.list_instruments()}
-    return {"open": [_paper_view(r, insts.get(r["instrument_id"])) for r in rows if r["status"] == "open"],
-            "closed": [r for r in rows if r["status"] == "closed"][:50], "stats": paper.stats(rows)}
+    for r in rows:
+        r["ccy"] = trade_ccy(r, insts)
+    term = _terminal(rows, insts)
+    if instrumentId is not None:
+        term["open"] = [r for r in term["open"] if r["instrument_id"] == instrumentId]
+    return {**term, "closed": [r for r in rows if r["status"] == "closed"][:50], "stats": paper.stats(rows),
+            "record": paper.record_for(rows, setup)}
 
 
 @app.post("/api/paper/{trade_id}/close")
@@ -1458,19 +1887,22 @@ def paper_close(trade_id: int, body: PaperClose):
         raise HTTPException(404, "Trade not found")
     if tr["status"] != "open":
         raise HTTPException(409, "Trade already closed")
-    inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
-    px = body.exit or (mark_price(inst) if inst else None)
+    if tr.get("opt"):
+        px = body.exit or opt_mark(tr["opt"]) or tr.get("last_px")
+    else:
+        inst = db.get_instrument(tr["instrument_id"]) if tr["instrument_id"] else None
+        px = body.exit or (mark_price(inst) if inst else None)
     if px is None:
         raise HTTPException(422, "No live price: give the exit price.")
-    out = paper.close(tr, px, "manual", now_ms())
-    adapt.update(current_variant, base_weights())
-    return out
+    return _close_terminal(tr, px, "manual", now_ms())
 
 
 @app.delete("/api/paper/{trade_id}")
 def paper_remove(trade_id: int):
-    if not db.paper_delete(trade_id):
+    tr = db.paper_get(trade_id)
+    if not tr:
         raise HTTPException(404, "Trade not found")
+    paper.remove(tr)
     return {"ok": True}
 
 
@@ -1485,15 +1917,33 @@ class QuickAccount(BaseModel):
 @app.post("/api/account/quick")
 def account_quick(body: QuickAccount):
     """The extension's account setup: just what sizing needs. Everything else keeps its current value."""
-    acc = get_account()
-    acc.update(balance=body.balance, currency=body.currency.upper(), riskPct=body.riskPct, minRR=body.minRR,
-               peakBalance=max(float(acc.get("peakBalance") or 0), body.balance))
-    if body.leverage:
-        acc["leverage"] = body.leverage
-    db.kv_set("account", acc)
+    ccy = body.currency.upper()
+    set_sub(ccy, balance=body.balance, riskPct=body.riskPct, leverage=body.leverage)
+    shared = db.kv_get("account") or {}
+    shared.update(minRR=body.minRR)
+    if not accounts().get(shared.get("currency") or "") or shared.get("currency") is None:
+        shared["currency"] = ccy       # the first account set becomes the default one
+    db.kv_set("account", {k: v for k, v in shared.items() if k not in SUB_KEYS})
     with _plan_lock:
         _plan_cache.clear()
+    acc = get_account(ccy)
     return {k: acc.get(k) for k in ("balance", "currency", "riskPct", "minRR", "leverage")}
+
+
+@app.get("/api/accounts")
+def list_accounts():
+    """Every currency account: balance, peak, leverage and risk %."""
+    return {"accounts": [{"currency": c, **{k: get_account(c).get(k) for k in SUB_KEYS}} for c in accounts()],
+            "default": get_account()["currency"], "currencies": list(CURRENCIES)}
+
+
+@app.delete("/api/accounts/{currency}")
+def remove_account(currency: str):
+    a = accounts()
+    if a.pop(currency.upper(), None) is None:
+        raise HTTPException(404, "No account in that currency")
+    db.kv_set("accounts", a)
+    return {"ok": True}
 
 
 # ---------- Indian options (Upstox): chart direction -> option chain -> theta / expiry -> the contract to trade
@@ -1643,8 +2093,16 @@ def _optfwd_grade(sym: Optional[str] = None) -> int:
 def _opt_forward_tick(tg: dict, now: int) -> None:
     """After each poller snapshot: grade the open shadow trades, then record the read's new suggestion (if any)."""
     _optfwd_grade(tg["symbol"])
+    grade_paper_options(tg["symbol"])          # terminal option trades on the new snapshot
     a = options_analysis(tg["symbol"], tg["expiry"])
-    optfwd.record(a, now_ms())
+    if optfwd.record(a, now_ms()):
+        ml.score_open("india", ml.india_rows(), lambda i, p_: db.optfwd_close(i, ml_p=p_))
+
+
+@app.get("/api/ml")
+def ml_status():
+    """The filter models (display only): what they learned and their record against the rules alone."""
+    return {"chart": ml.record("chart", ml.chart_rows(ml_kind)), "india": ml.record("india", ml.india_rows())}
 
 
 @app.get("/api/options/forward")
@@ -1817,7 +2275,8 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
     pick_buy = None
     style_trades: dict = {}
     if chain:
-        risk_amt = float(acc.get("balance") or 0) * float(acc.get("riskPct") or 0) / 100 or None
+        inr = get_account("INR")          # Indian options are sized from the INR account
+        risk_amt = float(inr.get("balance") or 0) * float(inr.get("riskPct") or 0) / 100 or None
         eta = None
         a1 = (p.get("exitRules") or {}).get("atrEntry")
         if ib and direction:
@@ -1976,10 +2435,10 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
                 head = f"NEW {ib['plan']['direction']} setup locked ({ib['plan'].get('kind')}). " + head
     if chain:
         db.kv_set(f"ivlast:{sym}", {"t": now, "iv": chain.get("atmIv")})
-    return {
+    res = {
         "symbol": sym, "verdict": verdict, "headline": head, "expiry": ex, "expiries": meta["expiries"],
         "lotSize": meta["lotSize"], "underlyingType": meta["underlyingType"], "instrumentId": inst["id"],
-        "spot": spot, "plan": {k: p.get(k) for k in ("verdict", "direction", "score", "headline", "entry", "stop",
+        "spot": spot, "plan": {k: p.get(k) for k in ("engine", "poi", "verdict", "direction", "score", "headline", "entry", "stop",
                                                     "tp1", "tp2", "target", "rr", "roles", "stage", "lock",
                                                     "exitRules", "warnings")},
         "patterns": pats, "patternBias": pat_bias, "chain": chain and {k: v for k, v in chain.items() if k != "rows"},
@@ -1990,7 +2449,13 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         "volumeNote": vol_note, "tokenSet": bool(os.environ.get("UPSTOX_ACCESS_TOKEN")),
         "chainSource": chain_src, "chainTime": chain_ts, "flow": flow, "indexBias": ib, "menu": menu,
         **({"styleTrades": style_trades} if ib else {}),
+        "filter": ml.panel("india", ml.india_features(
+            [{"key": c["key"], "vote": c.get("vote")} for c in ib.get("checks") or []], ib.get("score"),
+            ib.get("entryStyle") or "market", ((menu or {}).get("pick") or {}).get("tag"), now, direction),
+            ml.india_rows) if ib and direction else None,
     }
+    notify_india(res)
+    return res
 
 
 def _chain_window(chain: dict, n: int = 10) -> list[dict]:

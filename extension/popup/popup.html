@@ -15,6 +15,9 @@
       button:disabled { opacity: .5; cursor: default; }
       button.primary { background: #2563eb; } button.primary:hover { background: #1d4ed8; }
       button.buy.on { background: #15803d; } button.sell.on { background: #b91c1c; }
+      #mChart.on, #mOpt.on { background: #1d4ed8; }
+      .acc { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 12px; margin-top: 6px; }
+      .acc b { float: right; }
       button.danger { background: #b91c1c; flex: 0 0 auto; padding: 4px 10px; }
       /* inside the on-page panel */
       body.embed { width: auto; background: #111827; }
@@ -55,9 +58,11 @@
       <!-- 1. account: asked first, used for every size -->
       <div class="card" id="acctCard">
         <div id="acctView"></div>
+        <div id="acctLive"></div>
         <div id="acctForm" hidden>
           <b>Your account</b>
-          <div class="sub">Used to size every trade so a loss stays small. Stored only in your local backend.</div>
+          <div class="sub">Your starting amount. From here on every trade you close in the terminal moves it, and the
+            size, margin and risk rules follow it. Saving again sets it to what you type (a deposit or a correction).</div>
           <label>Amount in account <input id="aBal" type="number" min="1" step="any" placeholder="e.g. 1000" /></label>
           <label>Currency <input id="aCur" type="text" maxlength="10" value="USD" /></label>
           <label>Risk per trade, % <input id="aRisk" type="number" min="0.1" max="5" step="0.1" value="1" /></label>
@@ -73,7 +78,14 @@
 
       <!-- 3. trade terminal (paper) -->
       <div class="card">
-        <b>Trade terminal</b> <span class="sub">paper: live P&amp;L only, nothing is sent to a broker</span>
+        <b>Trade terminal</b> <span class="sub">enter the trades you take: they run against your account. Nothing is sent to a broker.</span>
+        <div class="row"><button class="on" id="mChart">This chart</button><button id="mOpt">Indian option</button></div>
+        <div id="optFields" hidden class="grid">
+          <label>Symbol <input id="oSym" type="text" maxlength="40" placeholder="NIFTY" /></label>
+          <label>Strike <input id="oStrike" type="number" step="any" /></label>
+          <label>Expiry <input id="oExp" type="date" title="empty = the nearest" /></label>
+          <label>Type <select id="oKind"><option>CE</option><option>PE</option></select></label>
+        </div>
         <div class="row"><button class="buy on" id="tBuy">BUY</button><button class="sell" id="tSell">SELL</button></div>
         <div class="grid">
           <label>Entry <input id="tEntry" type="number" step="any" /></label>

@@ -404,29 +404,82 @@ ones, and names the one thing to fix next week.
 
 Clicking the extension icon opens or hides the panel on the page; there is no separate popup. Everything is shown open
 in it (no collapsed sections): the plan with entry, stop-loss, target and how much to trade, **Why this call**, the indicator snapshot, then sign-in,
-account, trade terminal, open trades, your paper results and settings. Sign-in, account, terminal and settings sit in an
+account, trade terminal, open trades, your results and settings. Sign-in, account, terminal and settings sit in an
 extension page embedded in the panel, so what you type there (the password especially) can't be read by the trading
-site's scripts. Nothing here places an order, and paper trades never change your balance.
+site's scripts. Nothing here places an order. The terminal is your account's mirror: the trades you enter there move
+the balance.
 
 Drag the title bar to move the panel. Drag its left, right or bottom edge, or a bottom corner (the grip at
 bottom right), to resize it; the size is remembered, and double-clicking an edge resets it. The content scrolls inside.
 
-1. **Account**: enter your balance, currency, risk % per trade and minimum R:R (at least 1:3; the default is 3). The
+1. **Accounts, one per currency**: **USD** for crypto, metals, forex and US markets, **INR** for Indian stocks,
+   indices and options (each market's trades, size, margin and risk desk use its own account, so USD and INR P&L never
+   mix; a forex pair quoted in another currency, e.g. EURJPY, is not converted). Each account has its own balance,
+   leverage and risk %; the risk rules and the minimum R:R are shared. Enter each account's starting balance, currency,
+   leverage, risk % per trade and minimum R:R. From then on the
+   balance is live: every trade closed in the terminal adds its P&L after fees (deleting a closed trade entered by
+   mistake takes it back out). Below it: **equity** (balance + open P&L), **margin used** and **free margin**
+   (notional / leverage; a bought option blocks its full premium; a sold option the margin you give, else an estimate),
+   **today's P&L**, and the risk desk's state. The risk desk (daily loss limit, max open trades, cool-down after
+   losses, tilt, drawdown throttle, open-risk cap) counts terminal trades, so the safe size and the blockers on the
+   panel follow what your account is actually doing. For the minimum R:R (at least 1:3; the default is 3). The
    engine then only issues setups whose final target pays at least that much **after fees and spread**. The nearer
    TP1 is used only if it clears the minimum by itself; otherwise the target is the first external liquidity pool
    (15m range extreme, 4h highs/lows, previous day/week high/low, or a chart pattern's measured move) that does.
 2. **This page**: the setup on the open chart (top of the panel), with the **safe size** for your account: units / lots,
    the money at risk, and the widest stop your smallest tradable size allows. If the plan's stop is wider than that, the
    panel says the trade does not fit your account.
-3. **Trade terminal**: BUY/SELL, entry, lots (or units), stop and target. *Use engine setup* fills in the plan. The
-   form shows the trade's R:R against your minimum and its risk as a % of your balance before you start it.
-4. **Open trades**: live P&L in money and R from the page's live price, a stop→target bar and an **Exit** button.
-   Trades close automatically when a candle reaches the stop or target. If one candle touches both, the stop is
-   assumed.
+3. **Trade terminal**, for every market. *This chart*: BUY/SELL, entry, lots (or units), stop and target on the
+   watched instrument (crypto, forex, metals, stocks, indices); *Use engine setup* fills in the plan. *Indian option*:
+   symbol (NIFTY, BANKNIFTY, RELIANCE ...), strike, CE/PE, expiry (empty = nearest), premium entry, stop, target and
+   lots; or press **I took this** on an option card in the India panel (entry at the live ask, the card's stop and
+   T2). A trade that needs more than the free margin is refused, as a broker would. One that breaks a risk rule is
+   still recorded (it mirrors what you did), with the rule it broke.
+4. **Open trades**: live P&L in money and R, a stop→target bar and an **Exit** button. Chart trades use the page's
+   live price and close when a candle reaches the stop or target (if one candle touches both, the stop is assumed).
+   Option trades use the option's last traded price from its chain (the stored 3-minute snapshots plus a live read
+   while the terminal is open), close at the stop / target on those prices, and at 15:15 IST unless *Close terminal
+   option trades at 15:15* is off (Account & Risk). Between snapshots a brief touch of the stop can be missed.
 5. **Journal and learning**: each trade stores the engine's verdict, score, checks and chart patterns at the moment you
    opened it, plus how far it went for you (MFE) and against you (MAE). Results are split into trades *with* the
-   engine and *against* it. Closed trades feed the same weight learning as the live forward test, so the checks that
-   actually preceded your winners gain weight.
+   engine and *against* it, and **by setup** (top-down OB / FVG ..., index option sweep / breakout / market, stock
+   option ...); the panel shows your record on the current setup next to the signal. **You vs the signal**: your fill
+   against the signal's entry (in R), and once the forward test's shadow trade of the same setup closes, your R next
+   to its R: the gap is execution (late entries, early manual exits), not the model. Results with rules kept vs
+   broken are shown side by side. Closed chart trades feed the same weight learning as the live forward test, so the
+   checks that actually preceded your winners gain weight; option trades feed the records and the comparison (the
+   index-options read has no learned weights yet).
+
+**Phone alerts (Telegram).** Every new setup and every exit can be sent to your phone by your own Telegram bot
+(free). Set up: message @BotFather, `/newbot`, put the token in `backend/.env` as `TELEGRAM_BOT_TOKEN`, restart the
+backend, send your bot any message, then **Account & Risk > Phone alerts > Link Telegram** and **Send test alert**.
+A setup alert carries the direction, entry, stop, TP1 / TP2 and R:R, the size for your account (and any risk rule
+blocking it), the checks that passed (why it should work) and the important ones that failed, the live evidence
+(this score band's live win rate and average R, the filter model's probability, your own record on the setup) and
+the warnings (news, spread ...). India calls carry the index plan, the ATM / ITM strikes with premiums, stop, targets
+and lots, the suggested strike and why, and the votes for and against. Exits: target, stopped, exit now,
+invalidated, stopped-but-still-valid, stop hunt. Each is sent once. Switches on Account & Risk: alerts on/off,
+chart setups, India calls, CONSIDER setups too, exits. Alerts come only while the backend runs: chart setups for
+instruments with a live feed (or a watched page), India calls from the NIFTY / BANKNIFTY chain poller during market
+hours. Advice only: nothing is traded.
+
+**NIFTY 50 + BANKNIFTY stock scan.** While the backend runs, every NIFTY 50 and NIFTY BANK stock (59 today; the
+lists come from NSE's published constituent files each day, a built-in copy if NSE can't be reached) is kept as a
+live instrument on 1m Upstox candles and gets the full top-down analysis, the setup lock and the forward test. It
+polls each stock every 2 minutes, in market hours only (09:15-15:30 IST, weekdays), with one request each, well
+inside Upstox's free limits; the first start loads about 25 days of 1m history per stock (a few minutes). A confirmed
+setup is sent to Telegram with the stock option to buy (strike, premium zone, stop, targets, lots, why that strike).
+Switch: Account & Risk > *Scan NIFTY 50 + BANKNIFTY stocks* (or `TSA_NSE_WATCH=0` in `.env`).
+
+**Filter model (information only).** Next to each setup the panel shows a win probability from a small model
+(`ml.py`, logistic regression, plain Python). It learns from the forward test's shadow trades: the probe track for
+crypto, metals, forex and stocks (every setup that passed the hard gates, whatever its score) and the options forward
+test for India. Inputs: which checks passed (the OI / VWAP / ... votes for India), score, reward : risk, session or
+time of day, market, direction, and for India the entry style and strike. It needs 40 closed shadow trades before the
+first fit. Each new shadow trade stores the probability the model gave it when it opened (from a model that had not
+seen its outcome), and the Live test page compares, on those trades only, the rules alone with the setups the filter
+rates at or above the average win rate and the ones it rates below. Until it has 30 such trades, and while it isn't
+beating the rules, the panel says so. It never changes a verdict, a size or a gate.
 
 **Chart patterns** are part of the plan. On the bias and levels timeframes the engine detects double tops/bottoms,
 head & shoulders (and inverse), triangles, flags and range breakouts on volume. A confirmed pattern agreeing with the

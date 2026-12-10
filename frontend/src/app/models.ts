@@ -483,6 +483,13 @@ export interface Account {
   tfEntry: number;
   topdownStop: 'swing' | 'structure';
   indiaEntry?: 'market' | 'range';
+  optionsIntraday?: boolean;
+  nseWatch?: boolean;
+  tgEnabled?: boolean;
+  tgChart?: boolean;
+  tgIndia?: boolean;
+  tgConsider?: boolean;
+  tgExits?: boolean;
   drawdownThrottle1Pct: number;
   drawdownThrottle2Pct: number;
   newsGate: boolean;
@@ -495,6 +502,7 @@ export interface AccountResponse {
   account: Account;
   presets: Record<string, Partial<Account>>;
   emotions: Record<string, string>;
+  accounts?: { currency: string; balance: number; peakBalance?: number; leverage?: number; riskPct?: number }[];
 }
 
 export interface Desk {
@@ -822,3 +830,16 @@ export interface OptForward {
   trades: OptFwdTrade[]; running: boolean;
 }
 export interface OptQuote { ltp: number | null; oi: number | null; prevOi: number | null; volume: number | null; ivDec: number | null }
+
+export interface MlGroup { trades: number; winRatePct: number | null; avgR: number | null; totalR: number; }
+export interface MlRecord {
+  kind: string; trained: number; minTrain: number; ready: boolean; baseWinPct: number | null;
+  effects: { name: string; w: number }[]; scored: number; minEval: number; cutPct: number; skill?: number | null;
+  rulesOnly: MlGroup; filterKeeps: MlGroup; filterSkips: MlGroup; verdict: string; helps?: boolean;
+}
+
+export interface TgStatus { token: boolean; chat: boolean; chatName?: string | null; fromEnv: boolean; sent: number;
+  failed: number; lastError: string | null; lastSent: number | null; }
+
+export interface NseWatch { running: boolean; enabled: boolean | null; symbols: string[]; ready: number; total: number;
+  pollSec: number; listSource: string | null; errors: Record<string, string>; }

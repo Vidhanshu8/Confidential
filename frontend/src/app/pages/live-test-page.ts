@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, DestroyRef, computed, inject, signa
 import { Api } from '../api';
 import { errText } from '../components/sizing-panel';
 import { fmtNum, fmtR, timeAgo } from '../format';
-import { AdaptState, ForwardResult, FwdStats } from '../models';
+import { AdaptState, ForwardResult, FwdStats, MlGroup, MlRecord } from '../models';
 
 /** Live forward test: shadow trades for every stop-buffer / exit variant, graded only on the live market. */
 @Component({
@@ -20,6 +20,39 @@ import { AdaptState, ForwardResult, FwdStats } from '../models';
       used. Nothing is sent to a broker.
     </p>
     @if (err()) { <p class="neg">{{ err() }}</p> }
+    @if (ml(); as m) {
+      <div class="card">
+        <h2>Filter model vs the rules (information only)</h2>
+        <p class="muted small">A win probability for every setup the rules produce, learned from the shadow trades. It never
+          changes a verdict, a size or a gate: it is shown on the panel for you to judge. Each shadow trade gets its
+          probability when it opens, from a model that has not seen its outcome; the record below uses only those trades.
+          "Filter keeps" = the setups it rated at or above the average win rate.</p>
+        <table>
+          <tr><th></th><th>Trained on</th><th>Scored</th><th>Rules alone</th><th>Filter keeps</th><th>Filter skips</th><th>Skill</th><th></th></tr>
+          @for (x of [['Crypto, metals, forex, stocks', m.chart], ['India index options', m.india]]; track $index) {
+            <tr>
+              <td>{{ x[0] }}</td>
+              <td class="num">{{ $any(x[1]).trained }} / {{ $any(x[1]).minTrain }}</td>
+              <td class="num">{{ $any(x[1]).scored }}</td>
+              <td class="num">{{ grp($any(x[1]).rulesOnly) }}</td>
+              <td class="num">{{ grp($any(x[1]).filterKeeps) }}</td>
+              <td class="num">{{ grp($any(x[1]).filterSkips) }}</td>
+              <td class="num">{{ $any(x[1]).skill != null ? ($any(x[1]).skill * 100).toFixed(0) + '%' : '–' }}</td>
+              <td class="small" [class.pos]="$any(x[1]).helps">{{ $any(x[1]).verdict }}</td>
+            </tr>
+          }
+        </table>
+        @for (x of [['Crypto / forex', m.chart], ['India', m.india]]; track $index) {
+          @if ($any(x[1]).effects.length) {
+            <p class="muted small">{{ x[0] }}, what moves the probability most:
+              @for (e of $any(x[1]).effects; track e.name) {
+                <span [class.pos]="e.w > 0" [class.neg]="e.w < 0">{{ e.name }} {{ e.w > 0 ? '▲' : '▼' }}</span>{{ $last ? '' : ' · ' }}
+              }
+            </p>
+          }
+        }
+      </div>
+    }
     @if (ad(); as a) {
       <div class="card">
         <div class="row between">
@@ -201,6 +234,7 @@ export class LiveTestPage {
   private api = inject(Api);
   r = signal<ForwardResult | null>(null);
   ad = signal<AdaptState | null>(null);
+  ml = signal<{ chart: MlRecord; india: MlRecord } | null>(null);
   err = signal('');
   protected readonly fmtR = fmtR;
   protected readonly fmtNum = fmtNum;
@@ -220,13 +254,18 @@ export class LiveTestPage {
 
   async load() {
     try {
-      const [r, a] = await Promise.all([this.api.forward(), this.api.adapt()]);
+      const [r, a, m] = await Promise.all([this.api.forward(), this.api.adapt(), this.api.ml().catch(() => null)]);
       this.r.set(r);
       this.ad.set(a);
+      this.ml.set(m);
       this.err.set('');
     } catch (e) {
       this.err.set(errText(e));
     }
+  }
+
+  grp(g: MlGroup): string {
+    return g.trades ? `${g.trades} · ${(g.winRatePct ?? 0).toFixed(0)}% · ${g.avgR != null ? (g.avgR >= 0 ? '+' : '') + g.avgR.toFixed(2) : '–'}R` : '–';
   }
 
   styleRows(ss: Record<string, FwdStats>): [string, FwdStats][] {

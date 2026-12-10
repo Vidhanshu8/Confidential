@@ -177,6 +177,20 @@ MIGRATIONS = [
     ("opt_fwd", "style", "ALTER TABLE opt_fwd ADD COLUMN style TEXT"),
     ("opt_fwd", "struct_idx", "ALTER TABLE opt_fwd ADD COLUMN struct_idx REAL"),
     ("opt_fwd", "hunted", "ALTER TABLE opt_fwd ADD COLUMN hunted INTEGER"),
+    # the terminal as an account: options, margin, the signal it was taken on, rules broken, balance after
+    ("paper_trades", "opt", "ALTER TABLE paper_trades ADD COLUMN opt TEXT"),
+    ("paper_trades", "setup", "ALTER TABLE paper_trades ADD COLUMN setup TEXT"),
+    ("paper_trades", "plan_entry", "ALTER TABLE paper_trades ADD COLUMN plan_entry REAL"),
+    ("paper_trades", "plan_stop", "ALTER TABLE paper_trades ADD COLUMN plan_stop REAL"),
+    ("paper_trades", "margin", "ALTER TABLE paper_trades ADD COLUMN margin REAL"),
+    ("paper_trades", "rule_breaks", "ALTER TABLE paper_trades ADD COLUMN rule_breaks TEXT"),
+    ("paper_trades", "balance_after", "ALTER TABLE paper_trades ADD COLUMN balance_after REAL"),
+    ("paper_trades", "shadow_r", "ALTER TABLE paper_trades ADD COLUMN shadow_r REAL"),
+    ("paper_trades", "last_px", "ALTER TABLE paper_trades ADD COLUMN last_px REAL"),
+    ("paper_trades", "ccy", "ALTER TABLE paper_trades ADD COLUMN ccy TEXT"),
+    # the filter model's win probability, stored when the shadow trade opens (scored only on unseen trades)
+    ("fwd_trades", "ml_p", "ALTER TABLE fwd_trades ADD COLUMN ml_p REAL"),
+    ("opt_fwd", "ml_p", "ALTER TABLE opt_fwd ADD COLUMN ml_p REAL"),
 ]
 
 _lock = threading.Lock()        # serialises writers (SQLite allows one writer at a time)
@@ -574,18 +588,19 @@ def delete_candles(instrument_id: int, ts: list[int]) -> int:
 # ---------------------------------------------------------------- paper trades (extension terminal)
 PAPER_COLS = ("instrument_id", "label", "direction", "opened_t", "entry", "stop", "target", "qty", "multiplier", "lots",
               "lot_units", "risk_amount", "fee_pct", "plan_verdict", "plan_direction", "plan_score", "plan_t", "checks",
-              "patterns", "with_plan", "notes")
+              "patterns", "with_plan", "notes", "opt", "setup", "plan_entry", "plan_stop", "margin", "rule_breaks", "ccy")
+PAPER_JSON = ("checks", "patterns", "opt", "rule_breaks")
 
 
 def _paper_row(r) -> dict:
     d = dict(r)
-    for k in ("checks", "patterns"):
+    for k in PAPER_JSON:
         d[k] = json.loads(d[k]) if d.get(k) else None
     return d
 
 
 def paper_add(t: dict) -> int:
-    vals = [json.dumps(t.get(k)) if k in ("checks", "patterns") and t.get(k) is not None else t.get(k) for k in PAPER_COLS]
+    vals = [json.dumps(t.get(k)) if k in PAPER_JSON and t.get(k) is not None else t.get(k) for k in PAPER_COLS]
     with _lock, conn() as c:
         cur = c.execute(f"INSERT INTO paper_trades ({', '.join(PAPER_COLS)}) VALUES ({', '.join('?' * len(PAPER_COLS))})", vals)
         return int(cur.lastrowid)
@@ -676,7 +691,7 @@ def optfwd_list(symbol: Optional[str] = None, status: Optional[str] = None, limi
 
 def optfwd_close(tid: int, **fields) -> None:
     keys = [k for k in fields if k in ("status", "closed_t", "exit", "exit_idx", "exit_reason", "half_t", "half_exit",
-                                       "pnl_unit", "pnl_lot", "r", "price_source", "hunted")]
+                                       "pnl_unit", "pnl_lot", "r", "price_source", "hunted", "ml_p")]
     with _lock, conn() as c:
         c.execute(f"UPDATE opt_fwd SET {', '.join(k + ' = ?' for k in keys)} WHERE id = ?", [fields[k] for k in keys] + [tid])
 
@@ -693,3 +708,19 @@ def optfwd_hunt_watch(symbol: Optional[str] = None) -> list[dict]:
 def optfwd_clear() -> int:
     with _lock, conn() as c:
         return c.execute("DELETE FROM opt_fwd").rowcount
+
+
+# ---------- the terminal vs the signal: the shadow trade of the same setup ----------
+def shadow_spot(instrument_id: int, plan_t: int, variant: str) -> Optional[float]:
+    """Net R of the forward test's shadow trade on the same plan (the active stop / exit variant), once closed."""
+    r = conn().execute("SELECT r_net FROM fwd_trades WHERE instrument_id = ? AND plan_t = ? AND variant = ? "
+                       "AND status IN ('win', 'loss', 'expired')", (instrument_id, plan_t, variant)).fetchone()
+    return r["r_net"] if r and r["r_net"] is not None else None
+
+
+def shadow_opt(symbol: str, label: str, t: int, window_ms: int = 15 * 60_000) -> Optional[float]:
+    """R of the options forward test's shadow buy of the same strike opened closest to t (within window_ms)."""
+    r = conn().execute("SELECT r FROM opt_fwd WHERE symbol = ? AND label = ? AND side = 'buy' AND status = 'closed' "
+                       "AND opened_t BETWEEN ? AND ? ORDER BY ABS(opened_t - ?) LIMIT 1",
+                       (symbol.upper(), label, t - window_ms, t + window_ms, t)).fetchone()
+    return r["r"] if r and r["r"] is not None else None

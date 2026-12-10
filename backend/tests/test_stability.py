@@ -102,7 +102,7 @@ def test_view_only_does_not_advance_state():
 
 def test_extension_ingest_rejects_bad_tick_and_returns_size():
     cl = TestClient(main.app)
-    main.db.kv_set("account", {**main.get_account(), "balance": 10_000, "riskPct": 1.0, "leverage": 100})
+    main.save_account({**main.get_account(), "balance": 10_000, "riskPct": 1.0, "leverage": 100})
     now = int(time.time() * 1000) // MIN * MIN
     cs = _gold(400)
     cs = [{**c, "t": now - (400 - i) * MIN} for i, c in enumerate(cs)]

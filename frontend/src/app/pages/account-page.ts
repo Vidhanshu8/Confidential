@@ -3,7 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { Api } from '../api';
 import { errText } from '../components/sizing-panel';
 import { fmtMoney, fmtR } from '../format';
-import { Account, Desk, ModelStats, Outlook } from '../models';
+import { Account, Desk, ModelStats, NseWatch, Outlook, TgStatus } from '../models';
 
 @Component({
   selector: 'app-account-page',
@@ -17,10 +17,21 @@ import { Account, Desk, ModelStats, Outlook } from '../models';
     </p>
 
     @if (a(); as acc) {
+      <p class="muted small">
+        One account per currency: <b>USD</b> for crypto, metals and forex, <b>INR</b> for Indian stocks, indices and
+        options. Each has its own balance, leverage and risk %; the rules below are shared.
+        @for (x of accs(); track x.currency) {
+          <button class="btn small" [class.primary]="x.currency === acc.currency" (click)="load(x.currency)">{{ x.currency }} {{ fmtMoney(x.balance, x.currency) }}</button>
+        }
+        @if (accs().length < 2) {
+          <button class="btn small" (click)="load(acc.currency === 'INR' ? 'USD' : 'INR')">Add {{ acc.currency === 'INR' ? 'USD' : 'INR' }} account</button>
+        }
+      </p>
       <div class="grid">
         <div class="card">
-          <h2>Account</h2>
+          <h2>{{ acc.currency }} account</h2>
           <label>Account balance <input type="number" min="0" step="any" [(ngModel)]="acc.balance" /></label>
+          <p class="muted small">Trades you close in the extension's trade terminal (and the trader journal) move this balance; the risk desk counts them.</p>
           <label>Currency <input [(ngModel)]="acc.currency" maxlength="10" /></label>
           <label title="1 = cash, no leverage">Leverage available <input type="number" min="1" step="any" [(ngModel)]="acc.leverage" /></label>
           <label title="Cap on the margin a single position may use">Max position size, % of account <input type="number" min="1" max="100" [(ngModel)]="acc.maxPositionPct" /></label>
@@ -29,6 +40,42 @@ import { Account, Desk, ModelStats, Outlook } from '../models';
             <p class="muted small">Peak balance {{ fmtMoney(acc.peakBalance, acc.currency) }} (used for drawdown throttling).
               <button class="btn small" (click)="resetPeak()">Reset peak to current</button></p>
           }
+        </div>
+        <div class="card">
+          <h2>Phone alerts (Telegram)</h2>
+          <p class="muted small">Every new setup (levels, size, why it should work, the evidence) and every exit, sent to
+            your phone by your own Telegram bot. Advice only: nothing is traded. Alerts come only while the backend runs.</p>
+          @if (tg(); as t) {
+            @if (!t.token) {
+              <ol class="small">
+                <li>In Telegram, message <b>&#64;BotFather</b>, send <code>/newbot</code>, pick a name. It replies with a token.</li>
+                <li>Put it in <code>backend/.env</code> as <code>TELEGRAM_BOT_TOKEN=…</code> and restart the backend.</li>
+                <li>Open your new bot in Telegram and send it any message, then come back and press Link.</li>
+              </ol>
+            } @else if (!t.chat) {
+              <p class="small">Bot token found. Send your bot any message in Telegram (e.g. /start), then:</p>
+            } @else {
+              <p class="small pos">Linked{{ t.chatName ? ' to ' + t.chatName : '' }} · {{ t.sent }} sent{{ t.failed ? ' · ' + t.failed + ' failed' : '' }}</p>
+            }
+            @if (t.lastError) { <p class="small neg">Last error: {{ t.lastError }}</p> }
+            <div class="row">
+              <button class="btn small" [disabled]="!t.token" (click)="tgLink()">{{ t.chat ? 'Re-link' : 'Link Telegram' }}</button>
+              <button class="btn small" [disabled]="!t.chat" (click)="tgTest()">Send test alert</button>
+            </div>
+          }
+          @if (tgMsg()) { <p class="small" [class.neg]="!tgOk()">{{ tgMsg() }}</p> }
+          <label title="The NIFTY 50 and NIFTY BANK stocks are analysed live (1m Upstox candles, every 2 minutes in market hours) and a setup is alerted with the stock option to buy.">
+            Scan NIFTY 50 + BANKNIFTY stocks <input type="checkbox" [(ngModel)]="acc.nseWatch" /></label>
+          @if (nse(); as n) {
+            <p class="muted small">Stock scan: {{ n.enabled === false ? 'off' : n.ready + ' of ' + n.total + ' stocks live' }}{{ n.listSource ? ' · list from ' + n.listSource : '' }}{{
+              objectKeys(n.errors).length ? ' · not loaded: ' + objectKeys(n.errors).join(', ') : '' }}</p>
+          }
+          <label>Alerts on <input type="checkbox" [(ngModel)]="acc.tgEnabled" /></label>
+          <label>Crypto, metals, forex, stocks setups <input type="checkbox" [(ngModel)]="acc.tgChart" /></label>
+          <label>India index-options calls <input type="checkbox" [(ngModel)]="acc.tgIndia" /></label>
+          <label title="Off: only TAKE setups (the strongest)">Include CONSIDER setups <input type="checkbox" [(ngModel)]="acc.tgConsider" /></label>
+          <label title="Target, stop, exit now, invalidated, stopped-but-valid, stop hunt">Exits and setup ends <input type="checkbox" [(ngModel)]="acc.tgExits" /></label>
+          <p class="muted small">Save the page to apply the switches.</p>
         </div>
 
         <div class="card">
@@ -113,6 +160,8 @@ import { Account, Desk, ModelStats, Outlook } from '../models';
           }
           <label title="India index options. Market: enter at the current price whenever the index read has a direction. Range: inside a range, wait for a sweep of the range edge against the read and a 5m close back inside (then a 1m break), or a breakout and its retest; outside a range it enters like Market. The options live test runs both.">
             India entry style <select [(ngModel)]="acc.indiaEntry"><option value="market">Market (enter now)</option><option value="range">Range: sweep / breakout retest</option></select></label>
+          <label title="Option trades you enter in the extension's terminal: closed at 15:15 IST on their option price, as the India read tells you. Turn off if you hold options overnight.">
+            Close terminal option trades at 15:15 <input type="checkbox" [(ngModel)]="acc.optionsIntraday" /></label>
           <label title="Classic engine only. Plans are built on closed candles of at least this timeframe. Shorter candles (e.g. 1-minute candles from the browser extension) are combined, and the forming candle is ignored, so a plan can only change when a candle closes.">
             Plan timeframe at least <select [(ngModel)]="acc.planMinTfSec"><option [ngValue]="60">1 min</option><option [ngValue]="300">5 min</option><option [ngValue]="900">15 min</option><option [ngValue]="3600">1 hour</option></select></label>
           <label title="Classic engine only (top-down confirms with the 5m break itself). A new TAKE / CONSIDER must appear on this many consecutive candle closes before it is shown as actionable. Once shown, the setup and its levels stay locked until the stop, the target, an opposite CHoCH, an opposite TAKE, or 20 candles without either.">
@@ -233,16 +282,40 @@ export class AccountPage {
     this.load();
   }
 
-  async load() {
-    const r = await this.api.account();
+  accs = signal<{ currency: string; balance: number }[]>([]);
+  tg = signal<TgStatus | null>(null);
+  nse = signal<NseWatch | null>(null);
+  protected objectKeys = Object.keys;
+  tgMsg = signal('');
+  tgOk = signal(true);
+
+  async loadTg() {
+    try { this.tg.set(await this.api.telegram()); } catch { /* backend offline */ }
+    try { this.nse.set(await this.api.nseWatch()); } catch { /* backend offline */ }
+  }
+
+  async tgLink() {
+    try { this.tg.set(await this.api.telegramLink()); this.tgOk.set(true); this.tgMsg.set('Linked: check Telegram for the confirmation.'); }
+    catch (e) { this.tgOk.set(false); this.tgMsg.set(errText(e)); }
+  }
+
+  async tgTest() {
+    try { this.tg.set(await this.api.telegramTest()); this.tgOk.set(true); this.tgMsg.set('Sent: check your phone.'); }
+    catch (e) { this.tgOk.set(false); this.tgMsg.set(errText(e)); }
+  }
+
+  async load(currency?: string) {
+    const r = await this.api.account(currency);
     this.a.set({ ...r.account });
+    this.accs.set((r.accounts ?? []).filter((x) => x.balance > 0));
     this.presets.set(r.presets);
     this.refreshOutlook();
+    this.loadTg();
   }
 
   async refreshOutlook() {
     try {
-      const o = await this.api.outlook();
+      const o = await this.api.outlook(this.a()?.currency);
       this.out.set(o.outlook);
       this.desk.set(o.desk);
       this.model.set(o.modelStats);
@@ -259,7 +332,8 @@ export class AccountPage {
   async save(acc: Account) {
     try {
       const saved = await this.api.saveAccount({ ...acc });
-      this.a.set({ ...saved });
+      try { this.nse.set(await this.api.nseWatchSync()); } catch { /* backend offline */ }
+      await this.load(saved.currency);
       this.ok.set(true);
       this.msg.set('Saved ✓');
       this.refreshOutlook();
@@ -270,7 +344,7 @@ export class AccountPage {
   }
 
   async resetPeak() {
-    const r = await this.api.resetPeak();
+    const r = await this.api.resetPeak(this.a()?.currency);
     this.a.set({ ...r });
     this.refreshOutlook();
   }

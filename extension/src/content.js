@@ -30,6 +30,8 @@
   let backend = { ok: null, url: '' }; // dashboard sync status
   let lastPlan = null; // deep analysis from the backend (multi-timeframe SMC/ICT), confirmed + locked
   let lastSize = null; // position size for that plan, from the account's risk rules
+  let lastRecord = null; // your closed terminal trades on this kind of setup
+  let lastFilter = null; // the filter model's win probability for this setup (display only)
   let instrumentId = null; // this page's instrument in the backend (from the ingest reply)
   let paperOpen = []; // paper trades running on this instrument (entered in the panel's trade terminal)
   let paperTimer = null;
@@ -89,6 +91,8 @@
           const prevPlan = lastPlan;
           lastPlan = r.body.plan;
           lastSize = r.body.size || null;
+          lastRecord = r.body.yourRecord || null;
+          lastFilter = r.body.filter || null;
           if (r.body.scoreRule) scoreRule = r.body.scoreRule;
           lastRejected = r.body.rejected || 0;
           planAlert(prevPlan, lastPlan);
@@ -103,11 +107,14 @@
   function api(method, path, body) {
     return chrome.runtime.sendMessage({ type: 'api', method, path, body });
   }
+  // Chart trades on this instrument, and in India mode the option trades on this index (priced by the backend).
   async function refreshPaper() {
-    if (!instrumentId) return;
+    if (!instrumentId && !indiaSym) return;
     try {
-      const r = await api('GET', `/api/paper?instrumentId=${instrumentId}`);
-      if (r && r.ok) paperOpen = (r.body && r.body.open) || [];
+      const r = await api('GET', '/api/paper');
+      if (r && r.ok) {
+        paperOpen = ((r.body && r.body.open) || []).filter((t) => (t.opt ? indiaSym && t.opt.symbol === indiaSym : t.instrument_id === instrumentId));
+      }
     } catch {}
     renderPaper();
   }
@@ -121,15 +128,15 @@
   function paperHtml() {
     if (!paperOpen.length) return '';
     return paperOpen.map((tr) => {
-      const px = lastPrice || tr.mark || tr.entry;
+      const px = tr.opt ? (tr.mark || tr.last_px || tr.entry) : (lastPrice || tr.mark || tr.entry);
       const { pnl, r } = livePnl(tr, px);
       const d = tr.direction === 'LONG' ? 1 : -1;
       const span = tr.target != null ? Math.abs(tr.target - tr.stop) : null;
       const pos = span ? Math.max(0, Math.min(100, ((px - tr.stop) * d) / span * 100)) : null;
-      const cur = (lastSize && lastSize.currency) || '';
+      const cur = tr.ccy || (lastSize && lastSize.currency) || '';
       return `<div class="paper" data-tid="${tr.id}">
-        <div><b class="${d > 0 ? 'pos' : 'neg'}">${d > 0 ? 'BUY' : 'SELL'}</b> ${fmtN(tr.lots)} lot${tr.lots === 1 ? '' : 's'} @ ${fmt(tr.entry)}
-          <span class="sub">paper</span></div>
+        <div><b class="${d > 0 ? 'pos' : 'neg'}">${d > 0 ? 'BUY' : 'SELL'}</b> ${tr.opt ? esc(tr.label) + ' · ' : ''}${fmtN(tr.lots)} lot${tr.lots === 1 ? '' : 's'} @ ${fmt(tr.entry)}
+          <span class="sub">terminal${tr.setup ? ' · ' + esc(tr.setup) : tr.with_plan === 0 ? ' · against the engine' : ''}</span></div>
         <div class="pnl ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${esc(cur)} <span>(${r >= 0 ? '+' : ''}${r.toFixed(2)}R)</span></div>
         <div class="sub">SL ${fmt(tr.stop)}${tr.target != null ? ` · TP ${fmt(tr.target)}` : ''}${tr.mfe_r != null ? ` · best ${tr.mfe_r.toFixed(2)}R / worst ${(tr.mae_r || 0).toFixed(2)}R` : ''}</div>
         ${pos != null ? `<div class="bar sltp" title="stop ← price → target"><i style="margin-left:${pos}%"></i></div>` : ''}
@@ -160,8 +167,25 @@
     });
   }
   async function exitPaper(id) {
-    const r = await api('POST', `/api/paper/${id}/close`, lastPrice ? { exit: lastPrice } : {});
+    const tr = paperOpen.find((t) => t.id === id);
+    // an option is priced from its chain by the backend; a chart trade exits at the price on this page
+    const r = await api('POST', `/api/paper/${id}/close`, lastPrice && !(tr && tr.opt) ? { exit: lastPrice } : {});
     if (r && !r.ok) notice = 'Could not exit the paper trade: ' + ((r.body && r.body.detail) || r.error || 'backend offline');
+    await refreshPaper();
+    render();
+  }
+  // An option card from the India read, into the terminal: entry at the live ask, the card's stop and T2.
+  async function takeOption(label, btn) {
+    const a = lastOpt;
+    const c = a && ((a.menu && a.menu.buy) || []).find((x) => x.label === label);
+    if (!c) return;
+    btn.disabled = true;
+    const r = await api('POST', '/api/paper', { option: { symbol: a.symbol, expiry: a.expiry.date, strike: c.strike, kind: c.kind },
+      direction: 'LONG', entry: c.ask || c.ltp, stop: c.stop, target: c.tp2, lots: c.lots || 1 });
+    notice = r && r.ok
+      ? `In the terminal: BUY ${a.symbol} ${c.label} · ${c.lots || 1} lot(s). Nothing is sent to your broker; this tracks it against your account.${
+        (r.body.warnings || []).length ? ' ' + r.body.warnings.join(' ') : ''}`
+      : 'Could not add the option trade: ' + ((r && r.body && r.body.detail) || (r && r.error) || 'backend offline');
     await refreshPaper();
     render();
   }
@@ -182,7 +206,7 @@
     saveData();                       // the old page's candles, under the old key
     curPath = p;
     await loadData();
-    lastPlan = lastSize = null;
+    lastPlan = lastSize = lastRecord = lastFilter = null;
     lastHist = null;
     instrumentId = null;
     paperOpen = [];
@@ -514,7 +538,7 @@
     candles = [];
     current = null;
     lastResult = null;
-    lastPlan = lastSize = null;
+    lastPlan = lastSize = lastRecord = lastFilter = null;
     instrumentId = null;
     paperOpen = [];
     chrome.runtime.sendMessage({ type: 'badge', action: null }).catch(() => {});
@@ -524,7 +548,7 @@
   async function resetData() {
     candles = [];
     current = null;
-    lastPlan = lastSize = null;
+    lastPlan = lastSize = lastRecord = lastFilter = null;
     jumpTicks = [];
     notice = 'History cleared.';
     saveData();
@@ -645,6 +669,7 @@
       }
       if (act === 'reset') resetData();
       if (act === 'exit') exitPaper(Number(a.dataset.id));
+      if (act === 'optTake') takeOption(a.dataset.label, a);
       if (act === 'forget') forgetSite();
       if (act === 'imode' && site) {
         site.india = a.dataset.m;
@@ -881,7 +906,24 @@
     return `<div class="size"><b>How much to trade</b>${s.preview ? ' <span class="sub">(if it confirms)</span>' : ''} ${s.allowed ? '' : '<span class="neg">(blocked)</span>'}<br>${fit}
       <span class="qty">${fmtQty(s)}</span><br>
       <span class="sub">risk ${s.riskAmount != null ? s.riskAmount.toFixed(2) : '–'} ${esc(s.currency || '')} (${s.riskPctUsed != null ? s.riskPctUsed.toFixed(2) : '–'}% of account)</span>
-      ${blockers}${notes}${hint}</div>`;
+      ${blockers}${notes}${hint}${recordHtml()}${filterHtml(lastFilter)}</div>`;
+  }
+  // The filter model's view of this setup. Information only: the rules make the call, you decide.
+  function filterHtml(x) {
+    if (!x) return '';
+    const sg = (v) => (v == null ? '–' : (v >= 0 ? '+' : '') + v.toFixed(2) + 'R');
+    if (x.p == null) return `<div class="sub" style="word-break:normal">Filter model: learning (${x.trained} of ${x.minTrain} closed shadow trades).</div>`;
+    const pct = Math.round(x.p * 100), base = x.baseWinPct != null ? Math.round(x.baseWinPct) : null;
+    const tone = base == null ? '' : pct >= base ? 'pos' : 'warn-t';
+    const rec = x.scored < x.minEval ? `record: ${x.scored} of ${x.minEval} scored trades so far`
+      : x.helps ? `<span class="pos">its picks ${sg(x.keepsAvgR)} vs rules ${sg(x.rulesAvgR)} per trade</span>`
+      : `<span class="warn-t">not beating the rules yet (${sg(x.keepsAvgR)} vs ${sg(x.rulesAvgR)}): ignore it</span>`;
+    return `<div class="sub" style="word-break:normal">Filter model: <b class="${tone}">${pct}% win chance</b>${base != null ? ` (average setup ${base}%)` : ''} · ${rec} · info only</div>`;
+  }
+  function recordHtml() {
+    const x = lastRecord;
+    if (!x || !x.trades) return '';
+    return `<div class="sub" style="word-break:normal">Your record on <b>${esc(x.setup)}</b>: ${x.trades} trade${x.trades === 1 ? '' : 's'} · ${Math.round(x.winRatePct)}% wins · ${x.avgR >= 0 ? '+' : ''}${x.avgR.toFixed(2)}R avg${x.trades < 10 ? ' (too few to judge yet)' : ''}</div>`;
   }
 
   let statusMsg = '';
@@ -1050,7 +1092,8 @@
           <div>T1 / T2<br><b class="pos">₹${fmt(c.tp1)} / ${fmt(c.tp2)}</b></div></div>
         <div class="sub">when ${esc(a.symbol)} is at ${idx(c.indexEntry)} · SL if back ${long ? 'below' : 'above'} ${idx(c.indexStop)} (${esc(c.stopAt || '')}) ·
           T1 ${esc(c.tp1At || '')} · ${c.rr1.toFixed(2)}R / ${c.rr2.toFixed(2)}R · ${c.lots ?? '–'} lot(s) · ₹${fmt(c.riskPerLot)} risk/lot · θ ₹${fmt(-c.thetaPerHourLot)}/lot/hr</div>
-        ${c.liquid ? '' : `<div class="sub warn-t">▲ ${esc(c.illiquid)}</div>`}</div>`;
+        ${c.liquid ? '' : `<div class="sub warn-t">▲ ${esc(c.illiquid)}</div>`}
+        <div class="btns"><button class="primary" data-a="optTake" data-label="${esc(c.label)}">I took this: ${c.lots || 1} lot(s) at ₹${fmt(c.ask || c.ltp)}</button></div></div>`;
     const spread = (x) => `<div class="paper"><div><b>${esc(x.label)}</b> <span class="sub">${esc(x.name)}</span></div>
         <div class="sub">credit ₹${fmt(x.creditPerLot)}/lot · max loss ₹${fmt(x.maxLossPerLot)}/lot · exit if ${esc(a.symbol)} closes 5m beyond ${idx(x.stopIndex)} ·
           decay by 15:15 ≈ ₹${fmt(x.decayByExitPerLot)}/lot · ${x.lots ?? '–'} lot(s)</div>
@@ -1069,7 +1112,7 @@
       ${chips}
       <div class="sig" style="background:${col};font-size:16px">${esc(a.verdict)}${m.preview ? ' · preview' : ''}</div>
       <div class="sub" style="color:#d1d5db;word-break:normal">${esc(a.headline)}</div>
-      ${lockHtml}${setupHtml}
+      ${lockHtml}${setupHtml}${filterHtml(a.filter)}
       ${(b.gates || []).filter((g) => !(a.headline || '').includes(g)).map((g) => `<div class="sub warn-t">▲ ${esc(g)}</div>`).join('')}
       <div class="sub">Index bias <b class="${b.bias === 'BULLISH' ? 'pos' : b.bias === 'BEARISH' ? 'neg' : ''}">${esc(b.bias || '–')} ${b.score > 0 ? '+' : ''}${b.score ?? ''}</b> ·
         OI flow ${esc(f.ok && !f.warming ? f.bias : 'warming up')}${f.walled && f.walled.walled ? ` · <b class="warn-t">WALLED ${fmt(f.walled.support + sh)}–${fmt(f.walled.resistance + sh)}</b>` : ''}</div>

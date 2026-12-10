@@ -90,10 +90,10 @@ export class Api {
   settings() { return this.get<Settings>('/settings'); }
   saveSettings(s: Settings) { return this.send<Settings>('put', '/settings', s); }
 
-  account() { return this.get<AccountResponse>('/account'); }
+  account(currency?: string) { return this.get<AccountResponse>('/account' + (currency ? `?currency=${currency}` : '')); }
   saveAccount(a: Account) { return this.send<Account>('put', '/account', a); }
-  resetPeak() { return this.send<Account>('post', '/account/reset-peak'); }
-  outlook() { return this.get<{ outlook: Outlook; modelStats: ModelStats; desk: Desk }>('/account/outlook'); }
+  resetPeak(currency?: string) { return this.send<Account>('post', '/account/reset-peak' + (currency ? `?currency=${currency}` : '')); }
+  outlook(currency?: string) { return this.get<{ outlook: Outlook; modelStats: ModelStats; desk: Desk }>('/account/outlook' + (currency ? `?currency=${currency}` : '')); }
   risk() { return this.get<Desk>('/risk'); }
   size(req: SizeRequest) { return this.send<SizeResult>('post', '/position-size', req); }
 
@@ -163,6 +163,12 @@ export class Api {
   options(symbol: string, expiry?: string) {
     return this.get<import('./models').OptionAnalysis>('/options/' + encodeURIComponent(symbol), expiry ? { expiry } : undefined);
   }
+  nseWatch() { return this.get<import('./models').NseWatch>('/nsewatch'); }
+  nseWatchSync() { return this.send<import('./models').NseWatch>('post', '/nsewatch/sync'); }
+  telegram() { return this.get<import('./models').TgStatus>('/telegram'); }
+  telegramLink() { return this.send<import('./models').TgStatus>('post', '/telegram/link'); }
+  telegramTest() { return this.send<import('./models').TgStatus>('post', '/telegram/test'); }
+  ml() { return this.get<{ chart: import('./models').MlRecord; india: import('./models').MlRecord }>('/ml'); }
   adapt(refresh = false) { return this.get<import('./models').AdaptState>('/adapt' + (refresh ? '?refresh=true' : '')); }
   resetAdapt() { return this.send<{ ok: boolean }>('delete', '/adapt'); }
   resetForward(instrumentId?: number) {

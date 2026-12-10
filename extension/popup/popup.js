@@ -16,8 +16,10 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmt = (x) => (x == null || !Number.isFinite(Number(x)) ? '–' : Number(x).toLocaleString(undefined, { maximumFractionDigits: Math.abs(x) < 10 ? 5 : 2 }));
 
 let st = null; // status from the page: price, instrument, plan, size
-let acct = null;
+let acct = null;      // the default account (shared settings: min R:R ...)
+let accts = [];       // one account per currency: [{currency, balance, peakBalance, leverage, riskPct}]
 let side = 'LONG';
+let mode = 'chart'; // the ticket: 'chart' (the instrument on this page) or 'opt' (an Indian option, priced from its chain)
 let open = [];
 let touched = false; // the user edited the form: stop auto-filling it
 
@@ -135,19 +137,29 @@ async function loadAccount() {
     $('acctView').innerHTML = '<span class="bad">Start the backend to size trades and run the terminal.</span>';
     return;
   }
-  const set = acct.balance > 0;
-  $('acctForm').hidden = set;
-  $('aBal').value = set ? acct.balance : '';
-  $('aCur').value = acct.currency || 'USD';
-  $('aRisk').value = acct.riskPct || 1;
+  try { accts = ((await api('GET', '/api/accounts')) || {}).accounts || []; } catch { accts = []; }
+  accts = accts.filter((a) => a.balance > 0);
+  $('acctForm').hidden = accts.length > 0;
+  if (!accts.length) editAccount({ currency: 'USD' });
   $('aRR').value = Math.max(3, acct.minRR || 3);
-  $('aLev').value = acct.leverage > 1 ? acct.leverage : '';
-  $('acctView').innerHTML = set
-    ? `<div class="row" style="align-items:center;margin:0"><div style="flex:1">Account <b>${fmt(acct.balance)} ${esc(acct.currency)}</b>
-         <div class="sub">risk ${acct.riskPct}% = ${fmt((acct.balance * acct.riskPct) / 100)} ${esc(acct.currency)} per trade · min 1:${acct.minRR}</div></div>
-         <button id="aEdit" style="flex:0 0 auto">Edit</button></div>`
+  // One account per currency: USD for crypto, metals and forex; INR for Indian stocks, indices and options.
+  $('acctView').innerHTML = accts.length
+    ? `<b>Your accounts</b> <span class="sub">(USD: crypto, metals, forex · INR: Indian stocks, indices, options)</span>
+      ${accts.map((a) => `<div class="row" style="align-items:center;margin:4px 0"><div style="flex:1"><b>${fmt(a.balance)} ${esc(a.currency)}</b>
+         <div class="sub">risk ${a.riskPct}% = ${fmt((a.balance * a.riskPct) / 100)} per trade · 1:${fmt(a.leverage || 1)} · min 1:${acct.minRR}</div></div>
+         <button data-aedit="${esc(a.currency)}" style="flex:0 0 auto">Edit</button></div>`).join('')}
+      ${accts.length < 2 ? '<div class="row" style="margin:0"><button id="aAdd">Add an account in another currency</button></div>' : ''}`
     : '';
-  if (set) $('aEdit').onclick = () => ($('acctForm').hidden = false);
+  for (const b of document.querySelectorAll('[data-aedit]')) b.onclick = () => editAccount(accts.find((a) => a.currency === b.dataset.aedit));
+  if ($('aAdd')) $('aAdd').onclick = () => editAccount({ currency: accts.some((a) => a.currency === 'INR') ? 'USD' : 'INR' });
+}
+
+function editAccount(a) {
+  $('acctForm').hidden = false;
+  $('aBal').value = a.balance > 0 ? a.balance : '';
+  $('aCur').value = a.currency || 'USD';
+  $('aRisk').value = a.riskPct || 1;
+  $('aLev').value = a.leverage > 1 ? a.leverage : '';
 }
 
 $('aSave').onclick = async () => {
@@ -193,9 +205,24 @@ function renderStatus() {
       <div>Target<b class="pos">${fmt(p.target)}</b></div><div>R:R<b>1:${p.rr != null ? p.rr.toFixed(1) : '–'}</b></div></div>
       <div class="sub">${lots != null ? `Safe size for your account: <b>${fmt(lots)} ${unitName}</b>, risking ${fmt(s.riskAmount)} ${esc(s.currency || '')}`
         : s && s.error ? `<span class="bad">${esc(s.error)}</span>` : ''}</div>` : ''}`;
-  if (!touched && st.price && !$('tEntry').value) $('tEntry').value = st.price;
+  if (mode === 'opt') $('tSizeLbl').textContent = 'Lots';
+  if (!touched && mode === 'chart' && st.price && !$('tEntry').value) $('tEntry').value = st.price;
   check();
 }
+
+function setMode(m) {
+  mode = m;
+  $('mChart').classList.toggle('on', m === 'chart');
+  $('mOpt').classList.toggle('on', m === 'opt');
+  $('optFields').hidden = m !== 'opt';
+  $('tUse').disabled = m === 'opt';   // option setups are taken from the option cards on the panel ("I took this")
+  $('tSizeLbl').textContent = m === 'opt' ? 'Lots' : $('tSizeLbl').textContent;
+  if (m === 'opt') $('tEntry').value = '';
+  touched = m === 'opt';
+  check();
+}
+$('mChart').onclick = () => setMode('chart');
+$('mOpt').onclick = () => setMode('opt');
 
 function useSetup() {
   const p = st && st.plan;
@@ -233,10 +260,11 @@ function check() {
       }
       const s = st && st.size;
       const unit = s && s.lotUnits ? s.lotUnits : 1;
-      if (lots > 0 && acct && acct.balance > 0) {
+      const a = accts.find((x) => x.currency === ((s && s.currency) || (acct && acct.currency)));
+      if (mode === 'chart' && lots > 0 && a && a.balance > 0) {
         const risk = Math.abs(e - sl) * lots * unit;
-        const pct = (risk / acct.balance) * 100;
-        out.push(`${pct <= acct.riskPct * 1.05 ? '<span class="ok">' : '<span class="bad">'}risk ${fmt(risk)} ${esc(acct.currency)} = ${pct.toFixed(2)}% of account</span>`);
+        const pct = (risk / a.balance) * 100;
+        out.push(`${pct <= a.riskPct * 1.05 ? '<span class="ok">' : '<span class="bad">'}risk ${fmt(risk)} ${esc(a.currency)} = ${pct.toFixed(2)}% of the ${esc(a.currency)} account</span>`);
       }
     }
   }
@@ -248,26 +276,40 @@ $('tSell').onclick = () => { touched = true; setSide('SHORT'); };
 for (const id of ['tEntry', 'tStop', 'tTgt', 'tLots']) $(id).addEventListener('input', () => { touched = true; check(); });
 $('tUse').onclick = useSetup;
 $('tOpen').onclick = async () => {
-  if (!st || !st.instrumentId) return ($('tErr').textContent = 'Watch this page first and let it sync to the backend.');
+  if (mode === 'chart' && (!st || !st.instrumentId)) return ($('tErr').textContent = 'Watch this page first and let it sync to the backend (or switch to "Indian option").');
   const entry = Number($('tEntry').value), stop = Number($('tStop').value), tgt = Number($('tTgt').value);
   const d = side === 'LONG' ? 1 : -1, word = side === 'LONG' ? 'buy' : 'sell';
   if (!(entry > 0)) return ($('tErr').textContent = 'Enter the entry price.');
   if (!$('tStop').value.trim() || !(stop > 0)) return ($('tErr').textContent = 'Enter a stop-loss: every trade needs one, it is how the risk is measured. "Use engine setup" fills it in when the engine has a setup.');
   if ((entry - stop) * d <= 0) return ($('tErr').textContent = `For a ${word} the stop-loss must be ${d > 0 ? 'below' : 'above'} the entry.`);
   if ($('tTgt').value.trim() && (!(tgt > 0) || (tgt - entry) * d <= 0)) return ($('tErr').textContent = `For a ${word} the target must be ${d > 0 ? 'above' : 'below'} the entry (or leave it empty).`);
-  const body = { instrumentId: st.instrumentId, direction: side, entry, stop };
+  const body = { direction: side, entry, stop };
   if (tgt > 0) body.target = tgt;
   const lots = Number($('tLots').value);
   if (!(lots > 0)) return ($('tErr').textContent = 'Enter the size.');
-  if (st.size && st.size.lotUnits) body.lots = lots; else body.qty = lots;
+  if (mode === 'opt') {
+    const sym = $('oSym').value.trim().toUpperCase(), strike = Number($('oStrike').value);
+    if (!sym) return ($('tErr').textContent = 'Enter the option symbol (NIFTY, BANKNIFTY, RELIANCE ...).');
+    if (!(strike > 0)) return ($('tErr').textContent = 'Enter the strike.');
+    body.option = { symbol: sym, strike, kind: $('oKind').value };
+    if ($('oExp').value) body.option.expiry = $('oExp').value;
+    body.lots = lots;
+  } else {
+    body.instrumentId = st.instrumentId;
+    if (st.size && st.size.lotUnits) body.lots = lots; else body.qty = lots;
+  }
   try {
-    await api('POST', '/api/paper', body);
-    $('tErr').textContent = '';
+    $('tOpen').disabled = true;
+    const r = await api('POST', '/api/paper', body);
+    $('tErr').innerHTML = (r.warnings || []).map((w) => `<div class="warn">${esc(w)}</div>`).join('')
+      + (r.record ? `<div class="sub">Your record on ${esc(r.record.setup)}: ${r.record.trades} · ${Math.round(r.record.winRatePct)}% wins · ${r.record.avgR >= 0 ? '+' : ''}${r.record.avgR.toFixed(2)}R avg</div>` : '');
     touched = false;
     $('tStop').value = $('tTgt').value = $('tLots').value = '';
     await loadTrades();
   } catch (e) {
     $('tErr').textContent = e.message;
+  } finally {
+    $('tOpen').disabled = false;
   }
 };
 
@@ -283,15 +325,17 @@ function pnlAt(tr, px) {
 function renderTrades() {
   const cur = (acct && acct.currency) || '';
   $('openList').innerHTML = open.length ? open.map((tr) => {
-    const here = st && st.instrumentId === tr.instrument_id && st.price;
-    const px = here ? st.price : tr.mark;
+    const here = !tr.opt && st && st.instrumentId === tr.instrument_id && st.price;
+    const px = here ? st.price : (tr.mark ?? tr.last_px);
     const v = px != null ? pnlAt(tr, px) : null;
     return `<div class="trade"><div class="row" style="margin:0;align-items:center">
         <div style="flex:1"><b class="${tr.direction === 'LONG' ? 'pos' : 'neg'}">${tr.direction === 'LONG' ? 'BUY' : 'SELL'}</b> ${fmt(tr.lots)} · ${esc(tr.label.slice(0, 22))}
-          <div class="sub">@ ${fmt(tr.entry)} · SL ${fmt(tr.stop)}${tr.target != null ? ' · TP ' + fmt(tr.target) : ''} · now ${fmt(px)}</div></div>
+          <div class="sub">@ ${fmt(tr.entry)} · SL ${fmt(tr.stop)}${tr.target != null ? ' · TP ' + fmt(tr.target) : ''} · now ${fmt(px)}${tr.margin ? ' · margin ' + fmt(tr.margin) : ''}</div>
+          ${tr.setup ? `<div class="sub">${esc(tr.setup)}${tr.slipR != null ? ` · fill ${tr.slipR >= 0 ? '+' : ''}${tr.slipR.toFixed(2)}R vs signal` : ''}</div>` : tr.with_plan === 0 ? '<div class="sub warn">against the engine</div>' : ''}
+          ${(tr.rule_breaks || []).length ? `<div class="sub bad">rule broken: ${esc(tr.rule_breaks[0])}</div>` : ''}</div>
         <div style="text-align:right">${v ? `<div class="big ${v.pnl >= 0 ? 'pos' : 'neg'}">${v.pnl >= 0 ? '+' : ''}${v.pnl.toFixed(2)}</div>
-          <div class="sub">${esc(cur)} · ${v.r >= 0 ? '+' : ''}${v.r.toFixed(2)}R</div>` : ''}</div>
-        <button class="danger" data-exit="${tr.id}" data-px="${px ?? ''}">Exit</button></div></div>`;
+          <div class="sub">${esc(tr.ccy || cur)} · ${v.r >= 0 ? '+' : ''}${v.r.toFixed(2)}R</div>` : ''}</div>
+        <button class="danger" data-exit="${tr.id}" data-px="${tr.opt ? '' : px ?? ''}">Exit</button></div></div>`;
   }).join('') : 'None.';
   for (const b of document.querySelectorAll('[data-exit]')) {
     b.onclick = async () => {
@@ -312,16 +356,49 @@ async function loadTrades() {
     const j = await api('GET', '/api/paper');
     open = j.open;
     renderTrades();
+    renderAccounts(j.accounts);
     const s = j.stats;
     const cur = (acct && acct.currency) || '';
+    const vs = s.vsSignal || {};
+    const sg = (x, d = 2) => (x == null ? '–' : (x >= 0 ? '+' : '') + x.toFixed(d));
     const row = (name, x) => `<tr><td>${name}</td><td>${x.trades} · ${x.winRatePct != null ? x.winRatePct.toFixed(0) + '% wins' : '–'} · ${x.avgR != null ? (x.avgR >= 0 ? '+' : '') + x.avgR.toFixed(2) + 'R avg' : '–'}</td></tr>`;
-    $('statsBox').innerHTML = `<b>Your paper results</b> <span class="sub">(journalled; the model learns from them)</span>
+    $('statsBox').innerHTML = `<b>Your results</b> <span class="sub">(journalled; chart trades also tune the engine's weights)</span>
       <table>${row('All closed', s)}${row('With the engine', s.withEngine)}${row('Against the engine', s.againstEngine)}
-      <tr><td>P&amp;L</td><td class="${s.pnl >= 0 ? 'pos' : 'neg'}">${s.pnl >= 0 ? '+' : ''}${s.pnl.toFixed(2)} ${esc(cur)}</td></tr>
+      ${Object.entries(s.pnlByCcy || {}).map(([c, v]) => `<tr><td>P&amp;L ${esc(c)}</td><td class="${v >= 0 ? 'pos' : 'neg'}">${v >= 0 ? '+' : ''}${v.toFixed(2)} ${esc(c)}</td></tr>`).join('')}
       ${s.avgMfeR != null ? `<tr><td>Avg best / worst</td><td>+${s.avgMfeR.toFixed(2)}R / ${s.avgMaeR.toFixed(2)}R</td></tr>` : ''}
-      <tr><td>Exits</td><td>target ${s.byExit.target} · stop ${s.byExit.stop} · manual ${s.byExit.manual}</td></tr></table>
+      <tr><td>Exits</td><td>target ${s.byExit.target} · stop ${s.byExit.stop} · manual ${s.byExit.manual}${s.byExit.time ? ' · 15:15 ' + s.byExit.time : ''}</td></tr>
+      ${s.rulesBroken && s.rulesBroken.trades ? `<tr><td>Rules kept / broken</td><td>${sg(s.rulesKept.avgR)}R / <span class="bad">${sg(s.rulesBroken.avgR)}R</span> avg (${s.rulesBroken.trades} broken)</td></tr>` : ''}</table>
+      ${vs.paired || vs.slipTrades ? `<div style="margin-top:6px"><b>You vs the signal</b> <span class="sub">(same setups, the forward test's shadow trade)</span></div>
+      <table>${vs.paired ? `<tr><td>Avg R: you / signal</td><td>${sg(vs.yourAvgR)} / ${sg(vs.signalAvgR)} (${vs.paired} trades)</td></tr>
+        <tr><td>Execution gap</td><td class="${vs.gapR >= 0 ? 'pos' : 'neg'}">${sg(vs.gapR)}R per trade</td></tr>` : ''}
+        ${vs.slipTrades ? `<tr><td>Entry vs signal</td><td>${sg(vs.avgSlipR)}R avg (+ = worse price)</td></tr>` : ''}
+        ${vs.manualExits ? `<tr><td>Your manual exits</td><td>${vs.manualExits} · cost ${sg(vs.manualExitCostR)}R each vs holding</td></tr>` : ''}</table>` : ''}
+      ${(s.bySetup || []).length ? `<div style="margin-top:6px"><b>By setup</b></div><table>${s.bySetup.slice(0, 8).map((x) => row(esc(x.setup), x)).join('')}</table>` : ''}
       ${j.closed.slice(0, 5).map((t) => `<div class="sub">${t.direction === 'LONG' ? 'BUY' : 'SELL'} ${esc(t.label.slice(0, 18))} · ${t.exit_reason} · <span class="${t.r >= 0 ? 'pos' : 'neg'}">${t.r >= 0 ? '+' : ''}${t.r.toFixed(2)}R</span></div>`).join('')}`;
   } catch {}
+}
+
+// The account as the terminal sees it: balance moved by closed trades, equity with the open P&L, margin, risk desk.
+function renderAccounts(list) {
+  const html = (list || []).filter((a) => a.balance > 0).map(accountHtml).join('');
+  if ($('acctLive').innerHTML !== html) $('acctLive').innerHTML = html;
+  for (const a of list || []) {             // a close moved a balance: keep the account list in step
+    const known = accts.find((x) => x.currency === a.currency);
+    if (known && Math.abs(known.balance - a.balance) > 1e-9) { loadAccount(); break; }
+  }
+}
+
+function accountHtml(a) {
+  const desk = a.desk;
+  const c = esc(a.currency);
+  const sg = (x) => `<span class="${x >= 0 ? 'pos' : 'neg'}">${x >= 0 ? '+' : ''}${fmt(x)}</span>`;
+  const lvl = desk && (desk.level === 'red' ? 'bad' : desk.level === 'amber' ? 'warn' : 'ok');
+  return `<div class="sub" style="margin-top:6px"><b>${c} account</b></div><div class="acc" style="margin-top:2px">
+      <div>Equity <b>${fmt(a.equity)} ${c}</b></div><div>Open P&amp;L <b>${sg(a.openPnl)}</b></div>
+      <div>Margin used <b>${fmt(a.marginUsed)}</b></div><div>Free margin <b>${fmt(a.freeMargin)}</b></div>
+      <div>Today <b>${desk ? sg(desk.todayPnl) : '–'}</b></div><div>Leverage <b>1:${fmt(a.leverage)}</b></div></div>
+    ${desk ? `<div class="sub ${lvl}" style="margin-top:4px">${desk.canTrade ? `Risk now ${desk.effectiveRiskPct.toFixed(2)}% per trade` : 'Stop: no new trades'}${
+      desk.reasons.length ? ' · ' + desk.reasons.map(esc).join(' · ') : ''}</div>` : ''}`;
 }
 
 // ---------------------------------------------------------------- page status + settings

@@ -270,6 +270,21 @@ def _nse_get(path: str, params: dict) -> Any:
                        "try again in a minute, or set UPSTOX_ACCESS_TOKEN to use Upstox instead.")
 
 
+NSE_INDEX_CSV = {"NIFTY 50": "ind_nifty50list.csv", "NIFTY BANK": "ind_niftybanklist.csv"}
+
+
+def nse_index_constituents(index: str) -> list[str]:
+    """The stocks in an NSE index ("NIFTY 50", "NIFTY BANK"), from NSE's published constituent list (CSV)."""
+    import csv as _csv
+    import httpx
+    r = httpx.get(f"https://nsearchives.nseindia.com/content/indices/{NSE_INDEX_CSV[index]}", timeout=20,
+                  follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                                                "(KHTML, like Gecko) Chrome/124 Safari/537.36",
+                                                  "Accept": "text/csv,*/*"})
+    r.raise_for_status()
+    return [row["Symbol"].strip() for row in _csv.DictReader(io.StringIO(r.text)) if (row.get("Symbol") or "").strip()]
+
+
 def nse_option_chain(symbol: str, expiry_date: str, index: bool) -> dict:
     """expiry_date YYYY-MM-DD. Returns NSE's {records: {data, underlyingValue, timestamp, ...}, filtered: ...}."""
     d = datetime.strptime(expiry_date, "%Y-%m-%d").strftime("%d-%b-%Y")
@@ -403,7 +418,8 @@ def fetch_candles(source: str, symbol: str, sec: int, days: int, include_forming
     cfg = SOURCES[source]
     if sec not in cfg["intervals"]:
         raise ValueError(f"{cfg['name']} supports intervals {cfg['intervals']} (seconds)")
-    days = max(1, min(days, cfg["maxDays"][sec]))
+    # days 0: today only (Upstox: the intraday endpoint alone, one request), for live feeds that are up to date
+    days = max(0 if source == "upstox" else 1, min(days, cfg["maxDays"][sec]))
     import httpx
 
     try:

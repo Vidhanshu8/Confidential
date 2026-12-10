@@ -21,6 +21,15 @@ _stop = threading.Event()
 _thread: Optional[threading.Thread] = None
 
 
+def _ist_day(t: int) -> int:
+    return (t + 19_800_000) // 86_400_000
+
+
+def _nse_open(now_ms: int) -> bool:
+    from .oichain import market_open
+    return market_open(now_ms)
+
+
 def status(instrument_id: int) -> Optional[dict]:
     return _state.get(instrument_id)
 
@@ -34,6 +43,10 @@ def due_instruments(now_ms: int) -> list[tuple[dict, dict, int]]:
             continue
         st = _state.get(inst["id"], {})
         if now_ms < st.get("next", 0):
+            continue
+        if spec.get("session") == "nse" and not _nse_open(now_ms):   # NSE stocks: only during market hours
+            continue
+        if now_ms < st.get("polled", 0) + int(spec.get("pollSec") or 0) * 1000:   # a slower poll (rate limits)
             continue
         last = db.get_candles(inst["id"], 1)
         last_t = last[-1]["t"] if last else 0
@@ -50,6 +63,9 @@ def update_one(inst: dict, feed: dict, last_t: int, refresh: Callable[[int], obj
     st = _state.setdefault(inst["id"], {"fails": 0})
     gap_days = (now_ms - last_t) / 86_400_000 if last_t else 2
     days = max(1, math.ceil(gap_days) + 1)
+    if feed["source"] == "upstox" and last_t and _ist_day(last_t) == _ist_day(now_ms):
+        days = 0                  # up to date: today's candles only, one request
+    st["polled"] = now_ms
     try:
         candles, _ = marketdata.fetch_candles(feed["source"], feed["symbol"], sec, days)
     except Exception as e:  # keep the loop alive; show the error on the instrument

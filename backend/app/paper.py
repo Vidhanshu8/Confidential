@@ -92,10 +92,11 @@ def apply_balance(delta: float, ccy: str) -> Optional[float]:
 
 
 # ---------------------------------------------------------------- grading
-def grade(tr: dict, candles: list[dict], candle_sec: int, now_ms: int) -> Optional[dict]:
+def grade(tr: dict, candles: list[dict], candle_sec: int, now_ms: int, exit_by: Optional[int] = None) -> Optional[dict]:
     """Chart trades: track MFE / MAE and close the trade if its stop or target traded on a candle after it was opened.
     The opening candle only counts from the next one (we don't know where in it you got filled); when a candle
-    touches both, the stop is assumed first."""
+    touches both, the stop is assumed first. exit_by: intraday trades are closed on the candle that ends at this time
+    (Indian stocks / indices: 15:15 IST)."""
     if tr["status"] != "open" or is_opt(tr):
         return None
     d = 1 if tr["direction"] == "LONG" else -1
@@ -116,6 +117,8 @@ def grade(tr: dict, candles: list[dict], candle_sec: int, now_ms: int) -> Option
             return {"mfe_r": max(mfe, _r(tr, tr["target"])), "mae_r": min(mae, _r(tr, adv)), "close": tr["target"],
                     "reason": "target", "t": c["t"]}
         mfe, mae = max(mfe, _r(tr, fav)), min(mae, _r(tr, adv))
+        if exit_by and c["t"] + candle_sec * 1000 >= exit_by and c["t"] + candle_sec * 1000 <= now_ms:
+            return {"mfe_r": mfe, "mae_r": mae, "close": c["c"], "reason": "time", "t": c["t"]}
     return {"mfe_r": mfe, "mae_r": mae}
 
 

@@ -57,7 +57,36 @@ def clear(iid: int) -> None:
 LEVELS = ("verdict", "direction", "score", "entry", "limitEntry", "stop", "tp1", "tp2", "target", "rr", "rr1", "rr2")
 # The reasons behind a call. Saved with a confirmed setup so that, while it is locked, the panel explains the call it
 # shows (the setup's checks and score), not whatever the latest candle reads.
-WHY = ("checks", "blockers", "roles", "patterns", "rawVerdict", "headline", "poi")
+WHY = ("checks", "blockers", "roles", "patterns", "rawVerdict", "headline", "poi", "intraday")
+
+
+def final_target(setup: dict) -> float:
+    """Where the position finally exits, as the panel's management says. Managed: half at TP1, the rest to TP2 (even
+    when TP1 alone already paid the minimum R:R and is the plan's "target"). Single target: the whole position at the
+    target, no partials."""
+    d = 1 if setup["direction"] == "LONG" else -1
+    tp1, tp2 = setup.get("tp1"), setup.get("tp2")
+    if (setup.get("exitStyle") or "managed") == "managed" and tp1 is not None and tp2 is not None and (tp2 - tp1) * d > 0:
+        return tp2
+    return setup["target"]
+
+
+def _tp1_hit(setup: dict, path: list[dict]) -> Optional[dict]:
+    """The candle where TP1 traded, when TP1 is a partial (managed exits, the final target beyond it) and the stop
+    wasn't hit first (a candle touching both counts as the stop, as everywhere else). From the next candle on, the
+    plan's management has half off and the stop at breakeven."""
+    tp1, tgt = setup.get("tp1"), final_target(setup)
+    if tp1 is None or tgt is None or (setup.get("exitStyle") or "managed") != "managed":
+        return None
+    d = 1 if setup["direction"] == "LONG" else -1
+    if (tgt - tp1) * d <= 0:
+        return None
+    for c in path:
+        if (c["l"] <= setup["stop"]) if d > 0 else (c["h"] >= setup["stop"]):
+            return None
+        if (c["h"] >= tp1) if d > 0 else (c["l"] <= tp1):
+            return c
+    return None
 
 
 def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Optional[int] = None
@@ -65,8 +94,19 @@ def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Opt
     d = 1 if setup["direction"] == "LONG" else -1
     start = setup["t"] + plan_sec * 1000
     path = [c for c in candles if c["t"] >= start]
-    res = evaluate_outcome(setup["direction"], start - 1, setup["stop"], setup["target"], setup["entry"], path,
+    final = final_target(setup)
+    res = evaluate_outcome(setup["direction"], start - 1, setup["stop"], final, setup["entry"], path,
                            max_candles=10 ** 9)
+    h1 = _tp1_hit(setup, path)
+    if h1 is not None:
+        # Half is banked at TP1 and the rest runs with the stop at breakeven: coming back to the entry closes it there.
+        # That is not a stop-out, and price returning to TP1 afterwards is not a stop hunt.
+        rest = evaluate_outcome(setup["direction"], h1["t"], setup["entry"], final, setup["entry"], path,
+                                max_candles=10 ** 9)
+        if rest and rest["status"] == "loss":
+            return "closed", (f"TP1 {setup['tp1']:.6g} was taken (half off), then price came back to the entry "
+                              f"{setup['entry']:.6g}: the rest closed at breakeven")
+        res = rest
     rules = setup.get("exitRules")
     if rules:  # top-down engine: 1m exits run on every closed entry candle, before the stop is reached
         sec = int(rules.get("entrySec") or plan_sec)
@@ -78,7 +118,8 @@ def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Opt
     if res and res["status"] == "loss":
         return "stopped", f"stop {setup['stop']:.6g} was hit"
     if res and res["status"] == "win":
-        return "target", f"target {setup['target']:.6g} was reached"
+        return "target", (f"TP2 {final:.6g} was reached (TP1 {setup['tp1']:.6g} taken earlier)" if h1 is not None
+                          else f"target {final:.6g} was reached")
     events = p.get("confirmEvents") if rules else (p.get("smc") or {}).get("events", [])
     for e in events or []:
         if e.get("t", 0) > setup["t"] and e.get("type") == "CHoCH" and (e.get("dir") == "bull") != (d > 0):
@@ -88,7 +129,8 @@ def _ended(setup: dict, p: dict, candles: list[dict], plan_sec: int, now_ms: Opt
     age_sec = int((rules or {}).get("confirmSec") or plan_sec)
     age = (p["t"] - setup["t"]) // (age_sec * 1000) if p.get("t") else 0
     if age >= MAX_AGE:
-        return "expired", f"no stop or target in {age} candles: the idea went stale"
+        return "expired", (f"TP1 was taken, but the rest went nowhere in {age} candles: close it" if h1 is not None
+                           else f"no stop or target in {age} candles: the idea went stale")
     return None
 
 
@@ -145,6 +187,7 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
                 d = 1 if setup["direction"] == "LONG" else -1
                 risk = abs(setup["entry"] - setup["stop"]) or 1
                 price = candles[-1]["c"] if candles else setup["entry"]
+                h1 = _tp1_hit(setup, [c for c in candles if c["t"] >= setup["t"] + plan_sec * 1000])
                 out.update({k: setup.get(k) for k in LEVELS})
                 out["management"] = setup.get("management") or out.get("management")
                 out["exitRules"] = setup.get("exitRules")
@@ -160,7 +203,12 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
                                                      f"{' ' + fresh['direction'] if fresh['direction'] else ''}; that is not "
                                                      "a reason to exit. Your stop is."))
                 out["lock"] = {"status": "active", "since": setup["t"], "confirmedAt": setup.get("confirmedAt"),
-                               "candles": age, "maxAge": MAX_AGE, "progressR": (price - setup["entry"]) * d / risk}
+                               "candles": age, "maxAge": MAX_AGE, "progressR": (price - setup["entry"]) * d / risk,
+                               "tp1Hit": h1 is not None, "tp1At": h1["t"] if h1 else None}
+                if h1 is not None:
+                    out["headline"] = (f"TP1 {setup['tp1']:.6g} reached: take half off and move the stop to breakeven "
+                                       f"{setup['entry']:.6g}; the rest runs to {final_target(setup):.6g}. "
+                                       + out["headline"])
                 return out
             st["setup"] = None
             st["last"] = {"status": end[0], "reason": end[1], "t": t, "direction": setup["direction"]}
@@ -181,7 +229,8 @@ def apply(iid: int, p: dict, candles: list[dict], plan_sec: int, confirm: int, c
             else:
                 count = 1
             if count >= confirm:
-                st["setup"] = {**{k: fresh[k] for k in LEVELS}, "t": t, "confirmedAt": now_ms,
+                st["setup"] = {**{k: fresh[k] for k in LEVELS}, "exitStyle": p.get("exitStyle") or "managed",
+                               "t": t, "confirmedAt": now_ms,
                                "management": p.get("management"), "exitRules": p.get("exitRules"),
                                "why": {k: p.get(k) for k in WHY}}
                 out["whyAt"] = t

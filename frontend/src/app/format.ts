@@ -75,9 +75,9 @@ export function verdictClass(v: string | null | undefined, d?: string | null): s
 }
 
 export function investClass(v: string | null | undefined): string {
-  if (v === 'INVEST' || v === 'ACCUMULATE') return 'act-buy';
-  if (v === 'WATCHLIST') return 'act-consider';
-  if (v === 'AVOID') return 'act-sell';
+  if (v === 'INVEST' || v === 'ACCUMULATE' || v === 'BUY NOW' || v === 'BUY A STARTER') return 'act-buy';
+  if (v === 'WATCHLIST' || v === 'GOOD BUSINESS, WAIT') return 'act-consider';
+  if (v === 'AVOID' || v === 'GOOD BUSINESS, DOWNTREND') return 'act-sell';
   return 'act-hold';
 }
 

@@ -33,12 +33,14 @@ import { StockDetail } from '../models';
         </div>
       </div>
 
-      <div class="hero card" [class]="'hero card ' + investClass(a.verdict)">
+      @let cv = d.combined?.verdict || a.verdict;
+      <div class="hero card" [class]="'hero card ' + investClass(cv)">
         <div class="top">
           <div>
-            <span class="muted">Long-term verdict</span>
-            <div class="verdict">{{ a.verdict }}</div>
-            <div>{{ a.action }}</div>
+            <span class="muted">Long-term verdict (fundamentals + weekly / daily timing)</span>
+            <div class="verdict">{{ cv }}</div>
+            <div>{{ d.combined?.action || a.action }}</div>
+            @if (d.combined) { <div class="muted small">Fundamentals alone: {{ a.verdict }}. {{ a.action }}</div> }
           </div>
           <div class="score">
             <svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="15.9" class="trk" /><circle cx="18" cy="18" r="15.9" class="val" [attr.stroke-dasharray]="a.qualityScore + ' 100'" /></svg>
@@ -54,6 +56,36 @@ import { StockDetail } from '../models';
         </div>
         @for (f of a.redFlags; track f) { <div class="flag red">■ {{ f }}</div> }
       </div>
+
+      @if (d.timing; as t) {
+        <div class="card">
+          <h2>When to buy (weekly / daily timing)</h2>
+          @if (!t.ok) {
+            <p class="muted">{{ t.error }}</p>
+          } @else {
+            <p><b [class]="t.timing === 'BUY' || t.timing === 'STARTER' ? 'pos' : t.timing === 'AVOID' ? 'neg' : ''">{{ t.timing }}</b> · {{ t.stage }}. {{ t.why }}</p>
+            <div class="levels">
+              <div><span class="muted">Buy zone</span><b>{{ cur }}{{ fmt2(t.zone.lo) }}–{{ fmt2(t.zone.hi) }}</b></div>
+              <div><span class="muted">Thesis wrong on</span><b class="neg">weekly close &lt; {{ cur }}{{ fmt2(t.thesisStop) }}</b></div>
+              <div><span class="muted">Target{{ t.targetWhy ? ' (' + t.targetWhy + ')' : '' }}</span><b class="pos">{{ t.target != null ? cur + fmt2(t.target) : '–' }}</b></div>
+              <div><span class="muted">50-day / 30-week / 200-day</span><b>{{ fmt2(t.ma50) }} / {{ fmt2(t.w30) }} / {{ fmt2(t.ma200) }}</b></div>
+              <div><span class="muted">52-week range</span><b>{{ fmt2(t.lo52) }}–{{ fmt2(t.hi52) }}</b></div>
+            </div>
+            <table class="tbl">
+              <tr><th>Tranche</th><th>Buy at</th><th>Part</th><th>Qty{{ t.sizing ? ' (' + t.sizing.maxPositionPct + '% of ' + t.sizing.currency + ' ' + fmt2(t.sizing.balance) + ')' : '' }}</th></tr>
+              @for (x of t.tranches; track x.n) {
+                <tr><td>{{ x.n }}</td><td>{{ cur }}{{ fmt2(x.price) }}</td><td>{{ x.part }}</td><td>{{ x.qty ?? '–' }}</td></tr>
+              }
+            </table>
+            <ul class="checks">
+              @for (c of t.checks; track c.label) {
+                <li><span [class]="c.ok === true ? 'pos' : c.ok === false ? 'neg' : 'muted'">{{ c.ok === true ? '✓' : c.ok === false ? '✗' : '–' }}</span> {{ c.label }} <span class="muted small">{{ c.detail }}</span></li>
+              }
+            </ul>
+            <p class="muted small">Long-term timing only: the Trading tab's intraday rules never apply here. A Telegram alert is sent when this stock newly becomes a buy (checked daily after 16:00 IST).</p>
+          }
+        </div>
+      }
 
       <div class="grid">
         <div class="card">

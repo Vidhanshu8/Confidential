@@ -83,6 +83,7 @@ import { Plan } from '../models';
             @case ('new') { <span class="pos">New setup, confirmed on candle close. Levels are now locked.</span> }
             @case ('active') { <span class="pos">Locked setup · {{ lk.candles }} of {{ lk.maxAge }} candles · now {{ (lk.progressR ?? 0) >= 0 ? '+' : '' }}{{ (lk.progressR ?? 0).toFixed(2) }}R.
               Ends on stop, target, an opposite CHoCH, an opposite TAKE, or staleness — not on one candle's read.</span>
+              @if (lk.tp1Hit) { <span class="pos"><b>TP1 taken: half off, stop at breakeven {{ p.entry }}.</b></span> }
               @if (p.fresh; as f) { <span class="muted">Latest candle alone: {{ f.verdict }}{{ f.direction ? ' ' + f.direction : '' }} ({{ f.score }})</span> } }
             @case ('exit') { <span class="exit-now">EXIT {{ lk.direction }} NOW: {{ lk.reason }}</span> }
             @case ('stopped-valid') { <span class="warn-t"><b>Stopped, but still valid.</b> {{ lk.reason }}</span> }

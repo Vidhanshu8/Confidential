@@ -120,8 +120,14 @@ def grade(tr: dict, candles: list[dict], now_ms: Optional[int] = None, candle_se
         ex = early_exit(tr["direction"], rules, closed)
         if ex and (res is None or ex["t"] < res["closedT"]):
             tp1 = tr["tp1"] if tr["exits"] == "managed" else None
-            if tp1 is None or not any((c["h"] >= tp1 if d > 0 else c["l"] <= tp1) for c in closed if c["t"] <= ex["t"]):
-                r = (ex["exit"] - entry) * d / (abs(entry - tr["stop"]) or 1)
+            risk = abs(entry - tr["stop"]) or 1
+            half = tp1 is not None and any((c["h"] >= tp1 if d > 0 else c["l"] <= tp1) for c in closed if c["t"] <= ex["t"])
+            if not half:
+                r = (ex["exit"] - entry) * d / risk
+                res = {"status": "win" if r > 0 else "loss", "closedT": ex["t"], "exit": ex["exit"], "r": r}
+                upd["exit_reason"] = "early: " + ex["reason"]
+            elif ex.get("time"):  # intraday close-out after TP1: half was taken there, the rest goes at the bell
+                r = 0.5 * (tp1 - entry) * d / risk + 0.5 * max((ex["exit"] - entry) * d / risk, 0.0)
                 res = {"status": "win" if r > 0 else "loss", "closedT": ex["t"], "exit": ex["exit"], "r": r}
                 upd["exit_reason"] = "early: " + ex["reason"]
     if res:
@@ -140,6 +146,9 @@ def hunt(tr: dict, candles: list[dict], now_ms: int, candle_sec: int = 60) -> Op
     if struct is None or tr["closed_t"] is None:
         return 0 if struct is None else None
     d = 1 if tr["direction"] == "LONG" else -1
+    t0 = tr.get("entry_t") or tr.get("plan_t") or 0
+    if any(((c["h"] >= aim) if d > 0 else (c["l"] <= aim)) for c in candles if t0 <= c["t"] < tr["closed_t"]):
+        return 0    # TP1 traded before the stop: the trade had its move, a later return there is no stop hunt
     csec = int(rules.get("confirmSec") or candle_sec)
     end = tr["closed_t"] + HUNT_CANDLES * csec * 1000
     after = [c for c in candles if tr["closed_t"] < c["t"] <= end]

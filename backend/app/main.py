@@ -32,14 +32,15 @@ from pydantic import BaseModel, Field, model_validator
 from . import config  # noqa: F401  (loads backend/.env before anything reads the environment)
 from . import context, db, econcal, feeds, invest_extra, jobs, live, marketdata, newsreact, orderflow, practice
 from . import auth, backfill
-from . import adapt, forward, india, indialock, ml, notify, nsewatch, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
+from . import adapt, forward, india, indialock, intraday, invest_timing, marketwatch, ml, notify, nsewatch, oichain, optfwd, options as opt, paper, patterns, review, scanner, spreads, stability, validate
 from .clean import WIN as CLEAN_WIN, clean_candles, filter_incoming
 from .guard import GUARD_DEFAULTS, circuit, default_fee, gap_risk, market_kind, opts_for
 from .analysis import Settings, analyze, backtest, compute_series, score_at
-from .mtf import rel_volume_series
+from .mtf import rel_volume_series, tf_label
 from .orderbook import metrics as book_metrics
-from .topdown import ICT_W, build_topdown
-from .plan import CONSIDER_SCORE, TAKE_SCORE, build_plan, closed_resample, evaluate_outcome, journal_stats, replay
+from .topdown import ICT_W, build_topdown, early_exit
+from .plan import (CONSIDER_SCORE, TAKE_SCORE, build_plan, closed_resample, evaluate_outcome, evaluate_with_partial,
+                   journal_stats, replay)
 from .risk import EMOTIONS, RULE_DEFAULTS, desk_status, exposure_check, legs, trader_stats
 from .smc import kill_zone
 from . import fundamentals as fa
@@ -99,6 +100,9 @@ def _start_live_feeds():
             oichain.start(_oi_targets, _oi_fetch,
                           _opt_forward_tick if os.environ.get("TSA_OPT_FORWARD", "1") != "0" else None)
         nsewatch.start(_nse_ensure, get_account)     # NIFTY 50 + NIFTY BANK stocks: analysed live, alerts on setups
+        marketwatch.start(_market_ensure, get_account)   # crypto, gold, forex: the same, around the clock
+        if os.environ.get("TSA_INVEST_TIMING", "1") != "0":
+            threading.Thread(target=_invest_watch_loop, name="invest-watch", daemon=True).start()
 
 
 @app.on_event("shutdown")
@@ -107,11 +111,31 @@ def _stop_live_feeds():
     orderflow.stop_sampler()
     oichain.stop()
     nsewatch.stop()
+    marketwatch.stop()
+    _invest_stop.set()
 
 
 def _nse_ensure(sym: str) -> dict:
     """An NSE stock as a live 1m instrument (the same one its options page uses)."""
     return _opt_underlying(_opt_meta(sym), sym)
+
+
+def _market_ensure(source: str, symbol: str, days: int, label: str) -> dict:
+    """A crypto / metals / forex market as a live 1m instrument (history loaded, feed on)."""
+    r = history_fetch(HistoryFetch(source=source, symbol=symbol, candleSec=60, days=days, label=label))
+    return db.get_instrument(r["instrumentId"])
+
+
+@app.get("/api/marketwatch")
+def marketwatch_status():
+    return marketwatch.status()
+
+
+@app.post("/api/marketwatch/sync")
+def marketwatch_sync():
+    """Apply the on/off switch and load any missing markets now (in the background)."""
+    threading.Thread(target=marketwatch.sync, args=(_market_ensure, get_account), daemon=True).start()
+    return marketwatch.status()
 
 
 @app.get("/api/nsewatch")
@@ -216,20 +240,34 @@ class AccountModel(BaseModel):
     adaptive: bool = True                       # let live shadow-trade results tune stops, exits and weights
     planMinTfSec: int = Field(300, ge=60, le=14400)   # plans use closed candles of at least this timeframe
     confirmCandles: int = Field(2, ge=1, le=5)        # closes a new setup must survive before it is shown
-    engine: Literal["topdown", "classic"] = "topdown"  # topdown: 4h bias, 15m levels, 5m confirm, 1m entry
+    engine: Literal["topdown", "classic"] = "topdown"  # topdown: bias -> levels -> confirm -> entry (role TFs below)
     tfBias: int = Field(14400, ge=60, le=86400)
     tfLevels: int = Field(900, ge=60, le=14400)
     tfConfirm: int = Field(300, ge=60, le=3600)
     tfEntry: int = Field(60, ge=60, le=900)
+    # Indian stocks / indices trade one 9:15-15:30 session, so their top-down read runs on intraday timeframes
+    # (candles anchored to 9:15): a 4h bias barely moves within the day and blocks most intraday setups.
+    tfBiasIndia: int = Field(900, ge=60, le=86400)
+    tfLevelsIndia: int = Field(300, ge=60, le=14400)
+    tfConfirmIndia: int = Field(180, ge=60, le=3600)
+    tfEntryIndia: int = Field(60, ge=60, le=900)
+    # Trading tab, Indian stocks / indices: intraday only. Entries between these IST minutes of the day, everything
+    # closed at indiaExitMin (setups, forward test, terminal stock trades). Swing ideas live on the Investing tab.
+    indiaIntraday: bool = True
+    indiaFromMin: int = Field(9 * 60 + 25, ge=9 * 60 + 15, le=15 * 60 + 30)
+    indiaToMin: int = Field(14 * 60 + 45, ge=9 * 60 + 15, le=15 * 60 + 30)
+    indiaExitMin: int = Field(15 * 60 + 15, ge=9 * 60 + 15, le=15 * 60 + 30)
     topdownStop: Literal["swing", "structure"] = "swing"  # swing: under the 1m pullback; structure: beyond the 15m extreme
     indiaEntry: Literal["market", "range"] = "market"  # India index options: market entry, or range sweep / breakout retest
     optionsIntraday: bool = True                # terminal option trades are closed at 15:15 IST
     nseWatch: bool = True                       # keep analysing the NIFTY 50 + NIFTY BANK stocks live
+    marketWatch: bool = True                    # keep BTC, ETH, gold, silver, EURUSD, GBPUSD, USDJPY loaded live
     tgEnabled: bool = True                      # phone alerts through Telegram (when the bot is set up)
     tgChart: bool = True                        # crypto / forex / metals / stocks setups
     tgIndia: bool = True                        # India index-options calls
     tgConsider: bool = True                     # also CONSIDER setups (else TAKE only)
     tgExits: bool = True                        # setup ends: target, stop, exit, invalidated
+    tgInvest: bool = True                       # Investing: a stock newly in its long-term buy zone (daily, 16:00 IST)
     newsGate: bool = True                       # block sizing around high-impact releases
     newsBeforeMin: int = Field(30, ge=0, le=720)
     newsAfterMin: int = Field(15, ge=0, le=720)
@@ -300,8 +338,11 @@ def current_settings() -> Settings:
 NEWS_DEFAULTS = {"newsGate": True, "newsBeforeMin": 30, "newsAfterMin": 15, "forwardTest": True, "exitStyle": "managed",
                  "adaptive": True, "planMinTfSec": 300, "confirmCandles": 2,
                  "engine": "topdown", "tfBias": 14400, "tfLevels": 900, "tfConfirm": 300, "tfEntry": 60,
+                 "tfBiasIndia": 900, "tfLevelsIndia": 300, "tfConfirmIndia": 180, "tfEntryIndia": 60,
+                 "indiaIntraday": True, "indiaFromMin": 565, "indiaToMin": 885, "indiaExitMin": 915,
                  "topdownStop": "swing", "indiaEntry": "market", "optionsIntraday": True,
-                 "nseWatch": True, "tgEnabled": True, "tgChart": True, "tgIndia": True, "tgConsider": True, "tgExits": True}
+                 "nseWatch": True, "marketWatch": True, "tgEnabled": True, "tgChart": True, "tgIndia": True, "tgConsider": True, "tgExits": True,
+                 "tgInvest": True}
 
 
 # One account per currency (USD for crypto, metals, forex and US markets; INR for Indian stocks, indices and options):
@@ -377,8 +418,13 @@ def notify_plan(inst: dict, p: dict) -> None:
                                            ml_chart_view(inst, p),
                                            paper.record_for(db.paper_list(status="closed", limit=2000), setup_name(p)),
                                            _stock_option_lines(sym) if sym else None))
+        elif lk.get("status") == "active" and lk.get("tp1Hit") and acc.get("tgExits", True):
+            notify.once(f"tp1:{inst['id']}:{lk.get('since')}", notify.tp1_hit(inst["label"], p))
         elif lk.get("status") in notify.ENDS and lk.get("status") not in ("new", "active") and acc.get("tgExits", True):
-            notify.once(f"end:{inst['id']}:{lk['status']}:{lk.get('direction')}:{lk.get('reason')}",
+            # Keyed on the setup's level, not the text: "stopped but still valid" counts down the candles left in
+            # its reason, which would otherwise send the same alert again every candle.
+            what = lk.get("structure") if lk.get("status") in ("stopped-valid", "hunted") else lk.get("reason")
+            notify.once(f"end:{inst['id']}:{lk['status']}:{lk.get('direction')}:{what}",
                         notify.setup_end(inst["label"], lk))
     except Exception as e:      # an alert must never break the analysis
         print(f"telegram alert error ({inst.get('label')}): {e}")
@@ -575,7 +621,8 @@ PLAN_TTL_S = 30
 
 def _plan_key(inst: dict, candles: list[dict], acc: dict, spec: dict, book: Optional[dict], flow: Optional[dict],
               gopts: dict) -> str:
-    cfg = json.dumps([acc.get("minRR"), acc.get("feePct"), acc.get("engine"), roles_of(acc), acc.get("planMinTfSec"), spec,
+    cfg = json.dumps([acc.get("minRR"), acc.get("feePct"), acc.get("engine"), roles_for(inst, acc), intraday_on(inst, acc) and intraday.config(acc),
+                      acc.get("planMinTfSec"), spec,
                       asdict(current_settings()), current_weights(), gopts],
                      sort_keys=True, default=str)
     return f"{candles[-1]['t']}|{candles[-1]['c']}|{len(candles)}|{(book or {}).get('t')}|{(flow or {}).get('t')}|{hash(cfg)}"
@@ -598,9 +645,41 @@ def plan_input(inst: dict, candles: list[dict], acc: dict) -> tuple[list[dict], 
     return candles, base
 
 
-def roles_of(acc: dict) -> dict:
-    return {"bias": acc.get("tfBias"), "levels": acc.get("tfLevels"), "confirm": acc.get("tfConfirm"),
-            "entry": acc.get("tfEntry")}
+def roles_of(acc: dict, suffix: str = "") -> dict:
+    return {"bias": acc.get("tfBias" + suffix), "levels": acc.get("tfLevels" + suffix),
+            "confirm": acc.get("tfConfirm" + suffix), "entry": acc.get("tfEntry" + suffix)}
+
+
+NSE_OPEN_ANCHOR_MS = (3 * 3600 + 45 * 60) * 1000   # 9:15 IST = 03:45 UTC: where Indian session candles start
+
+
+def is_india(inst: dict) -> bool:
+    return market_kind(inst_text(inst), spec_of(inst)).startswith("india")
+
+
+def intraday_on(inst: dict, acc: dict) -> bool:
+    """Trading-tab rules for Indian markets: intraday only (entry window, 15:15 exit, targets reachable today)."""
+    return is_india(inst) and bool(acc.get("indiaIntraday", True))
+
+
+INDEX_KEYS = {"NIFTY": "UPSTOX:NSE_INDEX|NIFTY 50|", "BANKNIFTY": "UPSTOX:NSE_INDEX|NIFTY BANK|"}
+
+
+def index_candles(inst: dict) -> Optional[dict]:
+    """The index an Indian stock is measured against today (BANKNIFTY for bank stocks, else NIFTY), if loaded."""
+    if market_kind(inst_text(inst), spec_of(inst)) != "india_stock":
+        return None
+    sym = nsewatch.symbol_of(spec_of(inst)) or (inst.get("label") or inst["key"]).split()[0]
+    bench = nsewatch.benchmark_of(sym)
+    pre = INDEX_KEYS[bench]
+    ix = next((i for i in db.list_instruments() if i["key"].upper().startswith(pre)), None)
+    cs = db.get_candles(ix["id"], 4000) if ix else None
+    return {"label": bench, "candles": cs} if cs else None
+
+
+def roles_for(inst: dict, acc: dict) -> dict:
+    """Top-down role timeframes: the intraday set for Indian markets, the account's set for everything else."""
+    return roles_of(acc, "India") if is_india(inst) else roles_of(acc)
 
 
 def engine_plan(inst: dict, candles: list[dict], acc: dict, book, flow, fee: float, gopts: dict) -> dict:
@@ -609,8 +688,10 @@ def engine_plan(inst: dict, candles: list[dict], acc: dict, book, flow, fee: flo
     if acc.get("engine", "topdown") == "topdown":
         gopts = {"stopMode": acc.get("topdownStop", "swing"), **gopts}
         p = build_topdown(candles, inst["candle_sec"], current_settings(), float(acc["minRR"]), book, flow=flow,
-                          weights=current_weights(), fee_pct=fee, guard=gopts, roles=roles_of(acc), now_ms=now_ms(),
-                          smt=smt_partner(inst))
+                          weights=current_weights(), fee_pct=fee, guard=gopts, roles=roles_for(inst, acc), now_ms=now_ms(),
+                          smt=smt_partner(inst), session_anchor_ms=NSE_OPEN_ANCHOR_MS if is_india(inst) else 0,
+                          intraday={"cfg": intraday.config(acc), "index": index_candles(inst)}
+                          if intraday_on(inst, acc) else None)
         return p
     cs, plan_sec = plan_input(inst, candles, acc)
     p = build_plan(cs, plan_sec, current_settings(), float(acc["minRR"]), book, flow=flow,
@@ -776,6 +857,7 @@ def make_plan(inst: dict, candles: list[dict]) -> dict:
         st = (adapt.state().get("instruments") or {}).get(str(inst["id"])) or {}
         p["adaptive"] = {"variant": ev, "configured": current_variant(inst["id"]), "reason": st.get("reason"),
                          "since": st.get("since")}
+    p["exitStyle"] = adapt.parse(ev)[1]       # the lock, alerts and plan journal follow the style the panel shows
     if adapt.parse(ev)[1] == "target" and p.get("direction") and p.get("target") is not None:
         p["management"] = [m for m in p["management"] if not m.startswith(("Take 50%", "Trail the rest", "Time stop"))]
         p["management"].insert(2, f"Hold the full position to the target {p['target']:.6g} ({p['rr']:.1f}R). No partials, "
@@ -790,14 +872,48 @@ def update_plan_journal(inst: dict, candles: list[dict], plan: dict) -> None:
     """Grade the open engine plan against new candles; log a new plan when there is none open."""
     op = db.open_plan(inst["id"])
     if op:
-        res = evaluate_outcome(op["direction"], op["t"], op["stop"], op["target"], op["entry"], candles)
+        # Graded as the panel follows it: half off at TP1 with the stop to breakeven, and the plan's early exits
+        # (1m invalidation, crash candle, the 15:15 close for Indian markets). These grades feed the evidence check
+        # that can turn a TAKE into NO TRADE, so they must not count a TP1-then-reversal as a full loss.
+        d = 1 if op["direction"] == "LONG" else -1
+        risk = abs(op["entry"] - op["stop"]) or 1
+        managed = (op.get("exits") or "target") == "managed" and op.get("tp1") is not None
+        final = stability.final_target({"direction": op["direction"], "tp1": op.get("tp1"), "tp2": op.get("tp2"),
+                                        "target": op["target"], "exitStyle": "managed" if managed else "target"})
+        res = evaluate_with_partial(op["direction"], op["t"], op["stop"], op.get("tp1") if managed else None, final,
+                                    op["entry"], candles)
+        rules = json.loads(op["exit_rules"]) if op.get("exit_rules") else None
+        if rules:
+            sec = int(rules.get("entrySec") or inst["candle_sec"])
+            closed = [c for c in candles if c["t"] > op["t"] and c["t"] + sec * 1000 <= now_ms()]
+            ex = early_exit(op["direction"], rules, closed)
+            if ex and (res is None or ex["t"] < res["closedT"]):
+                tp1 = op.get("tp1") if managed else None
+                half = tp1 is not None and (final - tp1) * d > 0 and any(
+                    (c["h"] >= tp1 if d > 0 else c["l"] <= tp1) for c in closed if c["t"] <= ex["t"])
+                if not half:
+                    r = (ex["exit"] - op["entry"]) * d / risk
+                    res = {"status": "win" if r > 0 else "loss", "closedT": ex["t"], "exit": ex["exit"], "r": r}
+                elif ex.get("time"):
+                    r = 0.5 * (tp1 - op["entry"]) * d / risk + 0.5 * max((ex["exit"] - op["entry"]) * d / risk, 0.0)
+                    res = {"status": "win" if r > 0 else "loss", "closedT": ex["t"], "exit": ex["exit"], "r": r}
+        acc = get_account()
+        if not rules and intraday_on(inst, acc):   # older rows without exit rules: the 15:15 close
+            xb = intraday.exit_by_ms(op["t"], intraday.config(acc)["exitMin"])
+            if res is None or res["closedT"] >= xb:
+                bell = next((c for c in candles if c["t"] > op["t"] and c["t"] + inst["candle_sec"] * 1000 >= xb), None)
+                if bell:
+                    risk = abs(op["entry"] - op["stop"]) or 1
+                    r = (bell["c"] - op["entry"]) * (1 if op["direction"] == "LONG" else -1) / risk
+                    res = {"status": "expired", "closedT": bell["t"], "exit": bell["c"], "r": r}
         if res:
             db.close_plan(op["id"], res)
             op = None
     # Log the engine's own verdict, not the evidence-adjusted one, so a band that was paused keeps being measured.
     raw = plan.get("rawVerdict", plan["verdict"])
     if op is None and raw in ("TAKE", "CONSIDER") and plan["t"]:
-        db.add_plan(inst["id"], {**plan, "verdict": raw, "t": candles[-1]["t"] if candles else plan["t"]})
+        db.add_plan(inst["id"], {**plan, "verdict": raw, "t": candles[-1]["t"] if candles else plan["t"],
+                                 "exits": plan.get("exitStyle") or "managed"})
 
 
 def run_forward(inst: dict, candles: list[dict], p: dict) -> None:
@@ -1472,7 +1588,103 @@ def _stock_response(sym: str) -> dict:
     a = fa.analyze_stock(st["years"], st["price"], invest_settings(), bool(st["is_financial"]), st["history"])
     meta = {k: st.get(k) for k in ("symbol", "name", "currency", "sector", "price", "source", "updated_at", "note")}
     meta["isFinancial"] = bool(st["is_financial"])
-    return {"stock": meta, "analysis": a}
+    t, comb = invest_timing_for(st, a)
+    return {"stock": meta, "analysis": a, "timing": t, "combined": comb}
+
+
+# ---------- Investing: long-term timing on weekly / daily candles (invest_timing.py) ----------
+def _bench_of(sym: str) -> tuple[str, str]:
+    """(Yahoo symbol, label) of the market index a stock is measured against."""
+    return ("^NSEI", "NIFTY 50") if sym.upper().endswith((".NS", ".BO")) else ("^GSPC", "S&P 500")
+
+
+def invest_daily(sym: str) -> list[dict]:
+    """About 5 years of daily OHLC from Yahoo, fetched at most once a day per symbol. [] when offline."""
+    if os.environ.get("TSA_INVEST_TIMING", "1") == "0":
+        return []
+    day = datetime.now(opt.IST).strftime("%Y-%m-%d")
+    key = f"invdaily:{sym.upper()}"
+    hit = db.kv_get(key) or {}
+    if hit.get("day") == day and hit.get("candles"):
+        return hit["candles"]
+    try:
+        cs, _ = marketdata.fetch_candles("yahoo", sym, 86400, 1825)
+    except Exception:
+        return hit.get("candles") or []
+    cs = [{k: c[k] for k in ("t", "o", "h", "l", "c")} for c in cs if c.get("c")]
+    db.kv_set(key, {"day": day, "candles": cs})
+    return cs
+
+
+def invest_timing_for(st: dict, a: dict) -> tuple[dict, dict]:
+    sym = st["symbol"]
+    daily = invest_daily(sym)
+    if len(daily) < 220 and st.get("history"):      # offline / no Yahoo: the stored daily closes
+        daily = [{"t": h["t"], "o": h["c"], "h": h["c"], "l": h["c"], "c": h["c"]} for h in st["history"]]
+    bsym, blabel = _bench_of(sym)
+    bench = invest_daily(bsym)
+    t = invest_timing.analyze(daily, bench or None, blabel, a, st.get("price"))
+    if t.get("ok"):
+        # One balance for trading and investing: the stock's currency account sizes the long-term position.
+        acc = get_account("INR" if sym.upper().endswith((".NS", ".BO")) else "USD")
+        cap = float(acc.get("balance") or 0) * float(portfolio_settings().get("maxPositionPct") or 15) / 100
+        for x in t["tranches"]:
+            x["qty"] = int(cap / 3 / x["price"]) if x["price"] > 0 else 0
+        t["sizing"] = {"currency": acc["currency"], "balance": acc.get("balance"), "positionCap": cap,
+                       "maxPositionPct": float(portfolio_settings().get("maxPositionPct") or 15)}
+    return t, invest_timing.combine(a.get("verdict"), t)
+
+
+INVEST_ALERT = {"BUY NOW", "BUY A STARTER"}
+
+
+def invest_watch_once(force: bool = False) -> dict:
+    """Once a day after the Indian close (16:00 IST): re-read every Investing stock and alert on Telegram when one
+    newly becomes a buy (enters its buy zone in an uptrend, with qualifying fundamentals)."""
+    day = datetime.now(opt.IST).strftime("%Y-%m-%d")
+    stt = db.kv_get("invwatch") or {}
+    if not force and stt.get("day") == day:
+        return stt
+    prev = stt.get("verdicts") or {}
+    acc = get_account()
+    now_v, sent = {}, []
+    for row in db.list_stocks():
+        st = db.get_stock(row["symbol"])
+        if not st:
+            continue
+        try:
+            a = fa.analyze_stock(st["years"], st["price"], invest_settings(), bool(st["is_financial"]), st["history"])
+            t, comb = invest_timing_for(st, a)
+        except Exception:
+            continue
+        now_v[st["symbol"]] = comb["verdict"]
+        if comb["verdict"] in INVEST_ALERT and prev.get(st["symbol"]) not in INVEST_ALERT \
+                and acc.get("tgEnabled", True) and acc.get("tgInvest", True) and notify.configured():
+            notify.once(f"inv:{st['symbol']}:{day}", notify.invest_buy(st["symbol"], st.get("name"), comb, t, a,
+                                                                       "₹" if st["symbol"].upper().endswith((".NS", ".BO")) else "$"))
+            sent.append(st["symbol"])
+    stt = {"day": day, "verdicts": now_v, "sent": sent, "t": now_ms()}
+    db.kv_set("invwatch", stt)
+    return stt
+
+
+def _invest_watch_loop() -> None:
+    while not _invest_stop.wait(1800):
+        try:
+            n = datetime.now(opt.IST)
+            if n.hour >= 16:
+                invest_watch_once()
+        except Exception as e:
+            print("invest watch:", e)
+
+
+_invest_stop = threading.Event()
+
+
+@app.post("/api/invest/watch/run")
+def invest_watch_run():
+    """Run the daily long-term buy-zone check now (alerts only for stocks that newly became buys)."""
+    return invest_watch_once(force=True)
 
 
 @app.get("/api/invest/provider")
@@ -1667,8 +1879,11 @@ def _close_terminal(tr: dict, px: float, reason: str, t: int, mfe: Optional[floa
 
 
 def grade_paper(inst: dict, candles: list[dict]) -> None:
+    acc = get_account()
+    idy = intraday_on(inst, acc)
     for tr in db.paper_list(inst["id"], "open"):
-        g = paper.grade(tr, candles, inst["candle_sec"], now_ms())
+        xb = intraday.exit_by_ms(tr["opened_t"], intraday.config(acc)["exitMin"]) if idy else None
+        g = paper.grade(tr, candles, inst["candle_sec"], now_ms(), exit_by=xb)
         if not g:
             continue
         db.paper_update(tr["id"], mfe_r=g["mfe_r"], mae_r=g["mae_r"])
@@ -2246,7 +2461,7 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
     ib = None
     if meta["underlyingType"] == "INDEX":
         # Index options are traded intraday on the index's own read (OI flow, futures VWAP / OI, opening range,
-        # fast structure, CPR, VIX, SMT), not the 4h-based top-down plan used for crypto and forex.
+        # fast structure, CPR, VIX, SMT), not the top-down chart plan.
         ib = _india_bias(sym, meta, candles, ex, flow, acc.get("indiaEntry", "market"))
         indialock.check(sym, ib, candles, now)     # a locked setup replaces the fresh plan (its levels never move)
         ip = ib.get("plan")
@@ -2284,8 +2499,12 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
             left = max(15, india.EXIT_BY_MIN - (datetime.now(opt.IST).hour * 60 + datetime.now(opt.IST).minute))
             eta = min(left, max(15, 5 * (abs(u["target"] - u["entry"]) / ib["atr5"]) ** 2))
         elif direction and p.get("target") is not None and a1:
-            # Rough time to target: covering D ATRs of 1m candles takes about D² / 2 minutes, clamped to 15 min-3 days.
-            eta = min(3 * 375, max(15, (abs(p["target"] - p["entry"]) / a1) ** 2 / 2))
+            # Rough time to target: covering D ATRs of 1m candles takes about D² / 2 minutes, clamped to 15 min-3 days
+            # (intraday stock options: to the time left before the 15:15 exit).
+            cap = 3 * 375
+            if intraday_on(inst, acc):
+                cap = max(15, (intraday.exit_by_ms(now, intraday.config(acc)["exitMin"]) - now) / 60_000)
+            eta = min(cap, max(15, (abs(p["target"] - p["entry"]) / a1) ** 2 / 2))
         rec = opt.recommend(direction, {**u, "etaMin": eta}, chain, ex["t"], now,
                             meta["lotSize"], risk_amt, ivr)
         k_theta = rec["legs"][0]["strike"] if rec.get("legs") else atm_k
@@ -2326,6 +2545,24 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
             pick_buy = next((c for c in menu["buy"] if menu["pick"] and c["label"] == menu["pick"].get("label")), None)
             if pick_buy:
                 k_theta, iv_theta = pick_buy["strike"], pick_buy["iv"]
+        elif intraday_on(inst, acc):
+            # Stock options on the Trading tab are intraday too: ATM and one-ITM to buy, priced for the hours left
+            # before 15:15 (theta over hours, not days), on the stock's own intraday plan.
+            b5 = closed_resample(candles, inst["candle_sec"], 300, NSE_OPEN_ANCHOR_MS)[-60:]
+            atr5 = india._atr(b5) or abs(spot) * 0.002
+            exit_ms = intraday.exit_by_ms(now, intraday.config(acc)["exitMin"])
+            lv = {"entry": p.get("entry"), "stop": p.get("stop"), "tp1": p.get("tp1"), "tp2": p.get("tp2") or p.get("target")}
+            have = all(lv[k] is not None for k in lv)
+            menu = opt.strike_menu(direction if have else None, lv if have else None, chain, ex["t"], now,
+                                   meta["lotSize"], risk_amt, ivr, flow.get("walled"), atr5, exit_ms,
+                                   min(max(15, (exit_ms - now) / 60_000), eta or 60))
+            menu["preview"] = direction is None
+            if have:
+                for c in menu["buy"]:
+                    c.update(indexStop=lv["stop"], indexTp1=lv["tp1"], indexTp2=lv["tp2"], indexEntry=lv["entry"])
+            pick_buy = next((c for c in menu["buy"] if menu["pick"] and c["label"] == menu["pick"].get("label")), None)
+            if pick_buy:
+                k_theta, iv_theta = pick_buy["strike"], pick_buy["iv"]
     else:
         k_theta, iv_theta = atm_k, iv_for
     decay = opt.theta_profile(spot, k_theta, kind, iv_theta, ex["t"], now)
@@ -2341,7 +2578,10 @@ def options_analysis(symbol: str, expiry: Optional[str] = None):
         chk("Index bias (intraday: OI flow, futures VWAP / OI, opening range, structure, CPR, VIX, SMT)",
             direction is not None, f"{ib['bias']} {ib['score']:+d}: {ib['headline'][:200]}", hard=True)
     else:
-        chk("Chart setup (top-down: 4h bias → 15m level → 5m confirm → 1m entry)", direction is not None,
+        rt = p.get("roleTfs") or {}
+        chk("Chart setup (top-down: " + " → ".join(f"{tf_label(rt[k])} {n}" for k, n in (
+            ("bias", "bias"), ("levels", "level"), ("confirm", "confirm"), ("entry", "entry")) if rt.get(k)) + ")",
+            direction is not None,
             f"{p['verdict']}{' ' + p['direction'] if p.get('direction') else ''}: {p.get('headline', '')[:160]}", hard=True)
     chk("Chart patterns don't contradict", None if not conf else (pat_bias in (None, dir_word) if dir_word else None),
         "; ".join(f"{x['name']} {x['tf']} ({x['status']})" for x in pats[:5]) or "no clear pattern")

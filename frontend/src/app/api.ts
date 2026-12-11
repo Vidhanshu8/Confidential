@@ -165,6 +165,8 @@ export class Api {
   }
   nseWatch() { return this.get<import('./models').NseWatch>('/nsewatch'); }
   nseWatchSync() { return this.send<import('./models').NseWatch>('post', '/nsewatch/sync'); }
+  marketWatch() { return this.get<import('./models').MarketWatch>('/marketwatch'); }
+  marketWatchSync() { return this.send<import('./models').MarketWatch>('post', '/marketwatch/sync'); }
   telegram() { return this.get<import('./models').TgStatus>('/telegram'); }
   telegramLink() { return this.send<import('./models').TgStatus>('post', '/telegram/link'); }
   telegramTest() { return this.send<import('./models').TgStatus>('post', '/telegram/test'); }

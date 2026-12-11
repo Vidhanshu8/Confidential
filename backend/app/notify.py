@@ -174,6 +174,11 @@ def chart_setup(label: str, p: dict, size: Optional[dict], flt: Optional[dict], 
              f"Stop <b>{f(p.get('stop'))}</b>",
              f"TP1 <b>{f(p.get('tp1'))}</b> · TP2 <b>{f(p.get('tp2') or p.get('target'))}</b>"
              + (f" · R:R 1:{p['rr']:.1f}" if p.get("rr") else "")]
+    idy = p.get("intraday") or {}
+    if idy.get("todayLimit") is not None:
+        lines.append(f"Intraday: exit by {e(idy.get('exitAt'))} · today's realistic limit ≈ <b>{f(idy['todayLimit'])}</b>"
+                     + (" · TP1 is beyond it: full targets need an overnight hold (your call)" if idy.get("beyondToday") == "tp1"
+                        else " · TP2 is beyond it" if idy.get("beyondToday") == "tp2" else ""))
     if size and size.get("ok"):
         q = size.get("stdLots") if size.get("stdLots") is not None else size.get("qty")
         unit = "lots" if size.get("stdLots") is not None else "units"
@@ -209,8 +214,15 @@ def chart_setup(label: str, p: dict, size: Optional[dict], flt: Optional[dict], 
 
 
 ENDS = {"target": "🎯 Target reached", "stopped": "🛑 Stopped out", "exit": "🚪 EXIT now", "invalidated": "❌ Setup invalidated",
-        "expired": "⌛ Setup expired", "closed": "Setup closed", "stopped-valid": "🛑 Stopped, but the 15m setup is still valid",
+        "expired": "⌛ Setup expired", "closed": "✅ Setup closed", "stopped-valid": "🛑 Stopped, but the 15m setup is still valid",
         "hunted": "⚠️ Stop hunt: price reached TP1 after the stop"}
+
+
+def tp1_hit(label: str, p: dict) -> str:
+    """Chart setups: TP1 traded. The plan's management: half off, stop to breakeven, the rest to the final target."""
+    return (f"✅ TP1 hit · <b>{e(label)}</b> {e(p.get('direction') or '')}\n"
+            f"TP1 {f(p.get('tp1'))} reached: take half off and move the stop to breakeven {f(p.get('entry'))}. "
+            f"The rest runs to {f(p.get('tp2') if (p.get('exitStyle') or 'managed') == 'managed' and p.get('tp2') else p.get('target'))}.")
 
 
 def setup_end(label: str, lock: dict) -> str:
@@ -258,4 +270,25 @@ def india_trade(a: dict) -> str:
     if gates:
         lines += ["", "<b>Watch out</b>"] + [f"▲ {e(g)}" for g in gates]
     lines += ["", "<i>Advice only. Exit by 15:15. Check the chain before you act.</i>"]
+    return "\n".join(lines)
+
+
+def invest_buy(sym: str, name: Optional[str], comb: dict, t: dict, fund: Optional[dict], ccy: str = "") -> str:
+    """Investing tab: a long-term holding reached its buy zone (checked once a day after the close)."""
+    head = "💼 LONG-TERM BUY" if comb.get("verdict") == "BUY NOW" else "💼 LONG-TERM STARTER"
+    z, rs = t.get("zone") or {}, t.get("rs")
+    lines = [f"{head} · <b>{e(sym)}</b>{' · ' + e(name) if name and name != sym else ''} · {e(ccy)}{f(t.get('price'), 6)}",
+             f"<i>{e(comb.get('action'))}</i>", "",
+             f"Timing: {e(t.get('stage'))}. {e(t.get('why'))}",
+             f"Buy zone {f(z.get('lo'), 6)}–{f(z.get('hi'), 6)} · tranches "
+             + " / ".join(f(x["price"], 6) for x in t.get("tranches") or []),
+             f"Thesis wrong on {e(t.get('thesisWhy'))}"]
+    if t.get("target"):
+        lines.append(f"Target {f(t['target'], 6)} ({e(t.get('targetWhy'))})")
+    if rs:
+        lines.append(f"vs {e(rs['index'])}: {rs['r6']:+.1f}% vs {rs['b6']:+.1f}% over 6 months")
+    if fund:
+        lines.append(f"Fundamentals: {e(fund.get('verdict'))} · quality {fund.get('qualityScore')}/100 · "
+                     f"{e(fund.get('valuation'))}")
+    lines += ["", "Long-term idea (Investing), not an intraday trade. Advice only: nothing is traded."]
     return "\n".join(lines)

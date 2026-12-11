@@ -400,6 +400,43 @@ instrument and emotion. It lists every rule break (broke plan, engine said NO TR
 traded around a high-impact release, traded while tilted, logged mistakes), compares clean trades with rule-breaking
 ones, and names the one thing to fix next week.
 
+### Indian stocks and stock options: intraday only
+
+The Trading tab treats Indian markets as intraday (Account & Risk → *Indian markets intraday only*):
+
+- **Timeframes:** 15m bias → 5m levels → 3m confirm → 1m entry, with candles starting at 9:15 IST. Crypto, metals
+  and forex keep 4h / 15m / 5m / 1m. Both sets are editable.
+- **Entry window:** new setups only 9:25–14:45 IST on market days. Outside it a setup is shown, but as NO TRADE.
+- **15:15 exit:** setups, forward-test trades, the plan journal and terminal stock trades are all closed at 15:15.
+  Nothing is carried overnight.
+- **Today's limit:** each setup shows how far price realistically travels before 15:15 (1m ATR × √minutes left,
+  capped by the average daily range). When TP1 or TP2 lies beyond it, the setup is still shown, with today's limit
+  (exit near it or at 15:15) and the full targets marked as an overnight hold: your choice, with gap risk.
+- **TP1 alert:** when TP1 trades you get a Telegram alert (take half, stop to breakeven). A trade that then comes
+  back to the entry ends as *closed at breakeven*, not as a stop-out or a stop hunt.
+- **Intraday checks (scored):** VWAP side, opening-range break, today's open, CPR, previous-day high/low in the way,
+  strength vs NIFTY (BANKNIFTY for bank stocks), daily trend. New York session checks (kill zone, midnight open,
+  Power of 3) are not used on the NSE.
+- **Stock options:** ATM and one-ITM to buy, priced for the hours left before 15:15.
+- **Benchmarks:** the stock scan keeps NIFTY and BANKNIFTY live, which the strength check needs.
+
+Swing and long-term ideas belong to the Investing tab.
+
+### Crypto, gold and forex watch
+
+Like the NIFTY stock scan, the main 24-hour markets stay loaded as live 1m instruments while the backend runs, so
+their setups are analysed and alerted (Telegram, the panel) without opening a chart (`marketwatch.py`, switch on
+Account & Risk → *Watch crypto, gold and forex*):
+
+| Market | Source |
+|---|---|
+| BTC, ETH | Binance (live) |
+| EURUSD, GBPUSD, USDJPY | Yahoo (about a minute behind) |
+| XAUUSD, XAGUSD | MT5 or OANDA, only when set in `backend/.env` |
+
+Yahoo has no spot gold, only ~10-minute-delayed futures, which is too late (and at the wrong price) for 1m entries,
+so gold and silver wait for MT5 or OANDA. Markets you already follow on a live 1m feed are not loaded twice.
+
 ## The panel: everything in one place
 
 Clicking the extension icon opens or hides the panel on the page; there is no separate popup. Everything is shown open
@@ -725,6 +762,28 @@ stocks. The dividend calendar shows upcoming ex-dates and the usual payout month
 
 Valuation assumptions (required return, terminal growth, margin of safety, risk-free rate, growth cap) are editable on
 the Investing page. *Save & re-value all* re-scores every stock you have saved.
+
+### When to buy: weekly / daily timing
+
+Fundamentals say *what* to own. The timing read (`invest_timing.py`, about 5 years of daily Yahoo candles, fetched
+once a day) says *when* to buy it:
+
+- **Trend (weekly):** price vs a rising or falling 30-week average, plus weekly higher lows.
+  - Stage 2 uptrend: the only stage to add money in.
+  - Stage 4 downtrend: avoid.
+  - Sideways: a base. Buy the breakout above the prior 26 weeks, or the bottom of the base.
+- **Strength:** 6- and 12-month return vs NIFTY 50 (S&P 500 for US stocks).
+- **Stretch:** more than 30% over the 200-day or 12% over the 50-day average means wait.
+- **Buy zone:** between the 50-day and 30-week averages.
+- **Plan:**
+  - 3 tranches through the zone, sized from the stock's currency account (one balance for trading and investing)
+    and your Portfolio max-position %;
+  - the thesis is wrong on a weekly close below the last weekly higher low;
+  - target at intrinsic value.
+- **Combined verdict:** BUY NOW, BUY A STARTER, GOOD BUSINESS WAIT, GOOD BUSINESS DOWNTREND, WATCHLIST, HOLD / WATCH
+  or AVOID. Fundamentals come first: weak fundamentals are never rescued by a chart.
+- **Telegram:** once a day after 16:00 IST, a stock that *newly* becomes BUY NOW / BUY A STARTER is alerted
+  (switch: *Long-term buy-zone alerts*).
 
 ## Limitations
 

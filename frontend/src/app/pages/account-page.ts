@@ -3,7 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { Api } from '../api';
 import { errText } from '../components/sizing-panel';
 import { fmtMoney, fmtR } from '../format';
-import { Account, Desk, ModelStats, NseWatch, Outlook, TgStatus } from '../models';
+import { Account, Desk, MarketWatch, ModelStats, NseWatch, Outlook, TgStatus } from '../models';
 
 @Component({
   selector: 'app-account-page',
@@ -70,11 +70,19 @@ import { Account, Desk, ModelStats, NseWatch, Outlook, TgStatus } from '../model
             <p class="muted small">Stock scan: {{ n.enabled === false ? 'off' : n.ready + ' of ' + n.total + ' stocks live' }}{{ n.listSource ? ' · list from ' + n.listSource : '' }}{{
               objectKeys(n.errors).length ? ' · not loaded: ' + objectKeys(n.errors).join(', ') : '' }}</p>
           }
+          <label title="BTC, ETH (Binance, live), gold and silver (MT5 or OANDA when set up), EURUSD, GBPUSD, USDJPY (Yahoo): kept loaded on 1m candles so their setups are analysed and alerted around the clock. Markets you already follow live are not loaded twice.">
+            Watch crypto, gold and forex <input type="checkbox" [(ngModel)]="acc.marketWatch" /></label>
+          @if (mw(); as m) {
+            <p class="muted small">Market watch: {{ m.enabled === false ? 'off' : objectKeys(m.ready).length + ' of ' + m.markets.length + ' live' + (objectKeys(m.ready).length ? ' (' + objectKeys(m.ready).join(', ') + ')' : '') }}
+              @for (k of objectKeys(m.skipped); track k) { <br />{{ k }}: {{ m.skipped[k] }} }
+              @for (k of objectKeys(m.errors); track k) { <br /><span class="neg">{{ k }}: {{ m.errors[k] }}</span> }</p>
+          }
           <label>Alerts on <input type="checkbox" [(ngModel)]="acc.tgEnabled" /></label>
           <label>Crypto, metals, forex, stocks setups <input type="checkbox" [(ngModel)]="acc.tgChart" /></label>
           <label>India index-options calls <input type="checkbox" [(ngModel)]="acc.tgIndia" /></label>
           <label title="Off: only TAKE setups (the strongest)">Include CONSIDER setups <input type="checkbox" [(ngModel)]="acc.tgConsider" /></label>
           <label title="Target, stop, exit now, invalidated, stopped-but-valid, stop hunt">Exits and setup ends <input type="checkbox" [(ngModel)]="acc.tgExits" /></label>
+          <label title="Investing: once a day after 16:00 IST, a stock on your Investing list that newly becomes BUY NOW / BUY A STARTER (good fundamentals, weekly uptrend, price in its buy zone)">Long-term buy-zone alerts (Investing) <input type="checkbox" [(ngModel)]="acc.tgInvest" /></label>
           <p class="muted small">Save the page to apply the switches.</p>
         </div>
 
@@ -145,14 +153,26 @@ import { Account, Desk, ModelStats, NseWatch, Outlook, TgStatus } from '../model
             Exit style <select [(ngModel)]="acc.exitStyle"><option value="managed">Managed (TP1 + breakeven + TP2)</option><option value="target">Single target</option></select></label>
           <label title="Let live shadow-trade results switch each instrument's stop buffer / exit style (only on strong evidence: 30+ live trades, 90% confidence) and re-learn the confluence weights from live probe trades. Every change is logged on the Live test page.">
             Adaptive learning from live results <input type="checkbox" class="chk" [(ngModel)]="acc.adaptive" /></label>
-          <label title="Top-down: 4h bias, 15m levels, 5m confirmation, 1m entry, with 1m exits for fast reversals. Classic: one plan timeframe with higher-timeframe bias (the Scanner and Lab always use classic).">
+          <label title="Top-down: bias, levels, confirmation and entry timeframes (default 4h / 15m / 5m / 1m; Indian markets 15m / 5m / 3m / 1m), with 1m exits for fast reversals. Classic: one plan timeframe with higher-timeframe bias (the Scanner and Lab always use classic).">
             Engine <select [(ngModel)]="acc.engine"><option value="topdown">Top-down SMC/ICT (bias → levels → confirm → entry)</option><option value="classic">Classic (single plan timeframe)</option></select></label>
           @if (acc.engine !== 'classic') {
-            <label title="Each timeframe has one job. All use closed candles only.">Timeframes:
+            <label title="Each timeframe has one job. All use closed candles only.">Timeframes (crypto, metals, forex):
               bias <select [(ngModel)]="acc.tfBias">@for (o of tfOpts; track o[0]) { @if (o[0] >= 3600) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
               levels <select [(ngModel)]="acc.tfLevels">@for (o of tfOpts; track o[0]) { @if (o[0] >= 300 && o[0] <= 14400) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
               confirm <select [(ngModel)]="acc.tfConfirm">@for (o of tfOpts; track o[0]) { @if (o[0] <= 3600) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
               entry <select [(ngModel)]="acc.tfEntry">@for (o of tfOpts; track o[0]) { @if (o[0] <= 900) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select></label>
+            <label title="Indian stocks and indices (the NIFTY 50 / BANKNIFTY stock scan, stock options, Indian charts) trade one 9:15-15:30 session, so they use intraday timeframes, with candles starting at 9:15. A 4h bias barely moves within a day and blocks most intraday setups. Index options keep their own intraday read.">Indian markets:
+              bias <select [(ngModel)]="acc.tfBiasIndia">@for (o of tfOpts; track o[0]) { @if (o[0] >= 300 && o[0] <= 14400) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              levels <select [(ngModel)]="acc.tfLevelsIndia">@for (o of tfOpts; track o[0]) { @if (o[0] >= 180 && o[0] <= 3600) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              confirm <select [(ngModel)]="acc.tfConfirmIndia">@for (o of tfOpts; track o[0]) { @if (o[0] <= 900) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select>
+              entry <select [(ngModel)]="acc.tfEntryIndia">@for (o of tfOpts; track o[0]) { @if (o[0] <= 300) {<option [ngValue]="o[0]">{{ o[1] }}</option>} }</select></label>
+            <label title="Trading tab: Indian stocks, stock options and index charts are intraday only. No new setups outside the entry window; every setup, forward-test trade and terminal stock trade is closed at the exit time; targets must be reachable before it. Long-term ideas are on the Investing tab.">
+              Indian markets intraday only <input type="checkbox" [(ngModel)]="acc.indiaIntraday" /></label>
+            @if (acc.indiaIntraday !== false) {
+              <label>Indian entries from <input type="time" [ngModel]="hm(acc.indiaFromMin, 565)" (ngModelChange)="acc.indiaFromMin = mins($event)" />
+                to <input type="time" [ngModel]="hm(acc.indiaToMin, 885)" (ngModelChange)="acc.indiaToMin = mins($event)" />
+                · exit all at <input type="time" [ngModel]="hm(acc.indiaExitMin, 915)" (ngModelChange)="acc.indiaExitMin = mins($event)" /> IST</label>
+            }
           }
           @if (acc.engine !== 'classic') {
             <label title="1m swing: the stop sits just beyond the 1m pullback the entry came from (about a third of the risk, so bigger size for the same money, but hit more often). 15m extreme: beyond the 15m tap/sweep, with 1m early exits. The Live test runs both.">
@@ -266,6 +286,14 @@ import { Account, Desk, ModelStats, NseWatch, Outlook, TgStatus } from '../model
 export class AccountPage {
   private api = inject(Api);
   a = signal<Account | null>(null);
+  hm(m: number | undefined, dflt: number): string {
+    const v = m ?? dflt;
+    return `${String(Math.floor(v / 60)).padStart(2, '0')}:${String(v % 60).padStart(2, '0')}`;
+  }
+  mins(s: string): number {
+    const [h, m] = (s || '0:0').split(':').map(Number);
+    return h * 60 + (m || 0);
+  }
   tfOpts: [number, string][] = [[60, '1m'], [180, '3m'], [300, '5m'], [900, '15m'], [1800, '30m'], [3600, '1h'], [14400, '4h'], [86400, '1D']];
   presets = signal<Record<string, Partial<Account>>>({});
   out = signal<Outlook | null>(null);
@@ -285,6 +313,7 @@ export class AccountPage {
   accs = signal<{ currency: string; balance: number }[]>([]);
   tg = signal<TgStatus | null>(null);
   nse = signal<NseWatch | null>(null);
+  mw = signal<MarketWatch | null>(null);
   protected objectKeys = Object.keys;
   tgMsg = signal('');
   tgOk = signal(true);
@@ -292,6 +321,7 @@ export class AccountPage {
   async loadTg() {
     try { this.tg.set(await this.api.telegram()); } catch { /* backend offline */ }
     try { this.nse.set(await this.api.nseWatch()); } catch { /* backend offline */ }
+    try { this.mw.set(await this.api.marketWatch()); } catch { /* backend offline */ }
   }
 
   async tgLink() {
@@ -333,6 +363,7 @@ export class AccountPage {
     try {
       const saved = await this.api.saveAccount({ ...acc });
       try { this.nse.set(await this.api.nseWatchSync()); } catch { /* backend offline */ }
+      try { this.mw.set(await this.api.marketWatchSync()); } catch { /* backend offline */ }
       await this.load(saved.currency);
       this.ok.set(true);
       this.msg.set('Saved ✓');

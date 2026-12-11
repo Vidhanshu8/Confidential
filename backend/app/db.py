@@ -170,6 +170,10 @@ MIGRATIONS = [
     ("instruments", "plan_score", "ALTER TABLE instruments ADD COLUMN plan_score INTEGER"),
     ("stocks", "note", "ALTER TABLE stocks ADD COLUMN note TEXT"),
     ("stocks", "extra", "ALTER TABLE stocks ADD COLUMN extra TEXT"),
+    ("plans", "tp1", "ALTER TABLE plans ADD COLUMN tp1 REAL"),
+    ("plans", "exit_rules", "ALTER TABLE plans ADD COLUMN exit_rules TEXT"),
+    ("plans", "tp2", "ALTER TABLE plans ADD COLUMN tp2 REAL"),
+    ("plans", "exits", "ALTER TABLE plans ADD COLUMN exits TEXT"),
     ("fwd_trades", "checks", "ALTER TABLE fwd_trades ADD COLUMN checks TEXT"),
     ("fwd_trades", "exit_rules", "ALTER TABLE fwd_trades ADD COLUMN exit_rules TEXT"),
     ("fwd_trades", "exit_reason", "ALTER TABLE fwd_trades ADD COLUMN exit_reason TEXT"),
@@ -375,10 +379,12 @@ def open_plan(instrument_id: int) -> Optional[dict]:
 
 def add_plan(instrument_id: int, p: dict) -> None:
     with _lock, conn() as c:
-        c.execute("""INSERT INTO plans (instrument_id, t, direction, verdict, score, entry, stop, target, rr, checks)
-                     VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        c.execute("""INSERT INTO plans (instrument_id, t, direction, verdict, score, entry, stop, target, rr, checks,
+                                        tp1, exit_rules, tp2, exits)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (instrument_id, p["t"], p["direction"], p["verdict"], p["score"], p["entry"], p["stop"],
-                   p["target"], p["rr"], json.dumps(p["checks"])))
+                   p["target"], p["rr"], json.dumps(p["checks"]), p.get("tp1"),
+                   json.dumps(p["exitRules"]) if p.get("exitRules") else None, p.get("tp2"), p.get("exits")))
 
 
 def close_plan(plan_id: int, res: dict) -> None:

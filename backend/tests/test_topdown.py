@@ -237,3 +237,31 @@ def test_panel_says_stopped_but_still_valid_then_hunted():
     out = stability.apply(iid, {**wait, "t": 17 * MIN}, cs, 60, 1, True, 18 * MIN)
     assert out["lock"]["status"] == "hunted" and "Stop hunt" in out["headline"]
     stability.clear(iid)
+
+
+def test_session_anchored_resample():
+    """NSE 1h candles start at 9:15 IST (03:45 UTC), not on the UTC hour; 15m candles are unchanged."""
+    from app.mtf import resample
+    day = 1_765_000_000_000 // 86_400_000 * 86_400_000
+    open_ms = day + (3 * 3600 + 45 * 60) * 1000
+    cs = [{"t": open_ms + i * 60_000, "o": 1, "h": 1, "l": 1, "c": 1, "v": 1} for i in range(375)]
+    h = resample(cs, 3600, open_ms)
+    assert h[0]["t"] == open_ms and len(h) == 7          # 9:15, 10:15 ... 14:15, 15:15 (15-min stub)
+    assert [c["t"] for c in resample(cs, 900, open_ms)] == [c["t"] for c in resample(cs, 900)]
+    assert resample(cs, 3600)[0]["t"] == open_ms - 45 * 60_000   # unanchored: the UTC hour
+
+
+def test_india_uses_intraday_timeframes(monkeypatch):
+    from app import main
+    specs = {1: {"feed": {"source": "upstox", "symbol": "NSE_EQ|INE062A01020"}, "assetClass": "stock"},
+             2: {"feed": {"source": "binance", "symbol": "BTCUSDT"}, "assetClass": "crypto"}}
+    monkeypatch.setattr(main, "spec_of", lambda inst: specs[inst["id"]])
+    acc = {**main.NEWS_DEFAULTS}
+    india = {"id": 1, "key": "SBIN", "label": "SBIN NSE", "host": ""}
+    other = {"id": 2, "key": "BTCUSDT", "label": "BTCUSDT", "host": ""}
+    assert main.is_india(india) and not main.is_india(other)
+    assert main.roles_for(india, acc) == {"bias": 900, "levels": 300, "confirm": 180, "entry": 60}
+    assert main.roles_for(other, acc) == {"bias": 14400, "levels": 900, "confirm": 300, "entry": 60}
+    p = build_topdown(_walk(3000), 60, Settings(), roles=main.roles_for(india, acc),
+                      session_anchor_ms=main.NSE_OPEN_ANCHOR_MS)
+    assert p["roleTfs"] == {"entry": 60, "confirm": 180, "levels": 300, "bias": 900}

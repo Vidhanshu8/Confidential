@@ -211,8 +211,8 @@ export interface Plan {
   stage?: 'data' | 'bias' | 'levels' | 'confirm' | 'entry' | 'ready';
   roles?: PlanRole[];
   exitRules?: { invalidation: number | null; atrEntry: number; entrySec: number; confirmSec: number; structure: number } | null;
-  lock?: { status: 'confirming' | 'new' | 'active' | 'stopped' | 'stopped-valid' | 'hunted' | 'target' | 'invalidated' | 'expired' | 'exit'; have?: number; need?: number;
-    candles?: number; maxAge?: number; progressR?: number; reason?: string; direction?: Direction; since?: number } | null;
+  lock?: { status: 'confirming' | 'new' | 'active' | 'stopped' | 'stopped-valid' | 'hunted' | 'target' | 'closed' | 'invalidated' | 'expired' | 'exit'; have?: number; need?: number;
+    candles?: number; maxAge?: number; progressR?: number; reason?: string; direction?: Direction; since?: number; tp1Hit?: boolean } | null;
   fresh?: { verdict: Verdict; direction: Direction | null; score: number; headline: string } | null;
   stopPlan?: { stop: number; structure: number; buffer: number; avoided: string[]; roundStep: number } | null;
   guards?: PlanGuards | null;
@@ -478,6 +478,15 @@ export interface Account {
   confirmCandles: number;
   engine: 'topdown' | 'classic';
   tfBias: number;
+  tfBiasIndia?: number;
+  tfLevelsIndia?: number;
+  tfConfirmIndia?: number;
+  tfEntryIndia?: number;
+  indiaIntraday?: boolean;
+  tgInvest?: boolean;
+  indiaFromMin?: number;
+  indiaToMin?: number;
+  indiaExitMin?: number;
   tfLevels: number;
   tfConfirm: number;
   tfEntry: number;
@@ -485,6 +494,7 @@ export interface Account {
   indiaEntry?: 'market' | 'range';
   optionsIntraday?: boolean;
   nseWatch?: boolean;
+  marketWatch?: boolean;
   tgEnabled?: boolean;
   tgChart?: boolean;
   tgIndia?: boolean;
@@ -717,6 +727,21 @@ export interface InvestSettings {
 export interface StockDetail {
   stock: { symbol: string; name: string; currency: string | null; sector: string | null; price: number; source: string; updated_at: number; isFinancial: boolean; note?: string | null };
   analysis: FundAnalysis;
+  timing?: InvestTiming;
+  combined?: { verdict: string; action: string };
+}
+
+export interface InvestTiming {
+  ok: boolean; error?: string; price: number; trend: 'up' | 'down' | 'sideways'; stage: string;
+  timing: 'BUY' | 'STARTER' | 'WAIT' | 'AVOID'; why: string;
+  checks: { label: string; ok: boolean | null; detail: string }[];
+  ma50: number | null; ma200: number | null; w30: number | null; hi52: number; lo52: number; baseHigh: number;
+  ext200: number | null; ext50: number | null;
+  rs: { r6: number; b6: number; d6: number; r12: number | null; b12: number | null; d12: number | null; index: string } | null;
+  zone: { lo: number; hi: number }; inZone: boolean;
+  tranches: { n: number; price: number; part: string; qty?: number }[];
+  thesisStop: number; thesisWhy: string; buyBelow: number | null; target: number | null; targetWhy: string | null;
+  sizing?: { currency: string; balance: number; positionCap: number; maxPositionPct: number };
 }
 
 export interface FwdStats { closed: number; open: number; void: number; winRatePct: number | null; avgR: number | null; totalR: number;
@@ -843,3 +868,6 @@ export interface TgStatus { token: boolean; chat: boolean; chatName?: string | n
 
 export interface NseWatch { running: boolean; enabled: boolean | null; symbols: string[]; ready: number; total: number;
   pollSec: number; listSource: string | null; errors: Record<string, string>; }
+
+export interface MarketWatch { running: boolean; enabled: boolean | null; markets: string[];
+  ready: Record<string, string>; errors: Record<string, string>; skipped: Record<string, string> }

@@ -152,3 +152,96 @@ def test_locked_setup_shows_the_reasons_it_was_confirmed_on():
     assert out["checks"][0]["detail"] == "then" and out["blockers"] == [] and out["whyAt"] == MIN
     assert out["fresh"]["verdict"] == "WAIT"     # the latest read is still available alongside
     stability.clear(iid)
+
+
+def test_tp1_then_reversal_is_breakeven_not_a_stop_or_a_stop_hunt():
+    """The plan says: half off at TP1, stop to breakeven. A trade that reached TP1 and then came all the way back is
+    closed at breakeven with half banked. It is not 'stopped out', and price returning to TP1 later is not a 'stop hunt'."""
+    iid, S, M = 990_177, 60, MIN
+    stability.clear(iid)
+    xr = {"structure": 98.5, "confirmSec": 300, "entrySec": 60}
+    p = lambda t, v="NO TRADE": {**_p(t, v, target=103.0), "exitRules": xr if v == "TAKE" else None}  # noqa: E731
+    cs = [_c(0)]
+    stability.apply(iid, p(0, "TAKE"), cs, S, 1, True, 1)
+    cs.append(_c(M, hi=101.2))                                   # TP1 101 traded
+    a = stability.apply(iid, p(M), cs, S, 1, True, 2)
+    assert a["lock"]["status"] == "active" and a["lock"].get("tp1Hit") is True
+    cs.append(_c(2 * M, lo=98.8, hi=100.0, c=98.9))              # all the way back through entry to the old stop
+    b = stability.apply(iid, p(2 * M), cs, S, 1, True, 3)
+    assert b["lock"]["status"] == "closed" and "breakeven" in b["lock"]["reason"]
+    cs.append(_c(3 * M, lo=99.5, hi=101.3))                      # back to TP1 again
+    c = stability.apply(iid, p(3 * M), cs, S, 1, True, 4)
+    assert (c.get("lock") or {}).get("status") != "hunted"
+    stability.clear(iid)
+
+
+def test_a_real_stop_hunt_is_still_reported():
+    iid, S, M = 990_178, 60, MIN
+    stability.clear(iid)
+    xr = {"structure": 98.5, "confirmSec": 300, "entrySec": 60}
+    p = lambda t, v="NO TRADE": {**_p(t, v, target=103.0), "exitRules": xr if v == "TAKE" else None}  # noqa: E731
+    cs = [_c(0)]
+    stability.apply(iid, p(0, "TAKE"), cs, S, 1, True, 1)
+    cs.append(_c(M, lo=98.9, hi=100.2, c=99.8))                  # stop 99 hit before TP1 (a wick, structure 98.5 holds)
+    assert stability.apply(iid, p(M), cs, S, 1, True, 2)["lock"]["status"] in ("stopped", "stopped-valid")
+    cs.append(_c(2 * M, lo=99.6, hi=101.2))                      # then TP1 without you
+    assert stability.apply(iid, p(2 * M), cs, S, 1, True, 3)["lock"]["status"] == "hunted"
+    stability.clear(iid)
+
+
+def test_managed_style_runs_to_tp2_even_when_tp1_is_the_plan_target():
+    """Managed exits (the panel: half at TP1, rest to TP2): TP1 is not the end of the trade, even when TP1 alone paid
+    the minimum R:R and is the plan's 'target'."""
+    iid, S, M = 990_179, 60, MIN
+    stability.clear(iid)
+    p = lambda t, v="NO TRADE": {**_p(t, v, target=101.0), "exitStyle": "managed"}  # noqa: E731  tp1 101, tp2 103
+    cs = [_c(0)]
+    stability.apply(iid, p(0, "TAKE"), cs, S, 1, True, 1)
+    cs.append(_c(M, hi=101.2))
+    a = stability.apply(iid, p(M), cs, S, 1, True, 2)
+    assert a["lock"]["status"] == "active" and a["lock"]["tp1Hit"] and "103" in a["headline"]
+    cs.append(_c(2 * M, lo=100.2, hi=103.1))
+    b = stability.apply(iid, p(2 * M), cs, S, 1, True, 3)
+    assert b["lock"]["status"] == "target" and "TP2" in b["lock"]["reason"]
+    stability.clear(iid)
+
+
+def test_single_target_style_has_no_partials_or_breakeven():
+    iid, S, M = 990_180, 60, MIN
+    stability.clear(iid)
+    p = lambda t, v="NO TRADE": {**_p(t, v, target=103.0), "exitStyle": "target"}  # noqa: E731
+    cs = [_c(0)]
+    stability.apply(iid, p(0, "TAKE"), cs, S, 1, True, 1)
+    cs.append(_c(M, hi=101.2))
+    a = stability.apply(iid, p(M), cs, S, 1, True, 2)
+    assert a["lock"]["status"] == "active" and not a["lock"]["tp1Hit"]
+    cs.append(_c(2 * M, lo=98.8, hi=100.0, c=98.9))             # back to the stop: a real stop-out in this style
+    b = stability.apply(iid, p(2 * M), cs, S, 1, True, 3)
+    assert b["lock"]["status"] in ("stopped", "stopped-valid")
+    stability.clear(iid)
+
+
+def test_journal_grades_tp1_then_reversal_as_half_banked():
+    from app.plan import evaluate_with_partial
+    later = [_c(MIN, hi=101.2), _c(2 * MIN, lo=98.8, hi=100.0, c=98.9)]
+    r = evaluate_with_partial("LONG", 0, 99.0, 101.0, 103.0, 100.0, later)
+    assert r["status"] == "win" and abs(r["r"] - 0.5) < 1e-9 and r["exit"] == 100.0
+    full = evaluate_with_partial("LONG", 0, 99.0, 101.0, 103.0, 100.0, later + [_c(3 * MIN, lo=100.5, hi=103.2)])
+    assert full["r"] == 0.5     # the rest was already out at breakeven before TP2
+    win = evaluate_with_partial("LONG", 0, 99.0, 101.0, 103.0, 100.0, [_c(MIN, hi=101.2), _c(2 * MIN, lo=100.2, hi=103.2)])
+    assert abs(win["r"] - (0.5 * 1 + 0.5 * 3)) < 1e-9
+    stop = evaluate_with_partial("LONG", 0, 99.0, 101.0, 103.0, 100.0, [_c(MIN, lo=98.9, hi=101.2)])
+    assert stop["r"] == -1.0    # stop and TP1 in one candle: the stop counts first
+    assert evaluate_with_partial("LONG", 0, 99.0, None, 103.0, 100.0, later)["r"] == -1.0   # single target
+
+
+def test_stopped_but_valid_alert_is_sent_once(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main.notify, "configured", lambda: True)
+    monkeypatch.setattr(main.notify, "once", lambda k, txt: (k not in [x[0] for x in sent]) and sent.append((k, txt)))
+    inst = {"id": 990_181, "label": "TEST", "key": "TEST", "host": ""}
+    for left in (5, 4, 3):
+        lk = {"status": "stopped-valid", "direction": "LONG", "structure": 98.5,
+              "reason": f"... (up to {left} more 5m candles)."}
+        main.notify_plan(inst, {"lock": lk, "verdict": "WAIT", "direction": None})
+    assert len(sent) == 1

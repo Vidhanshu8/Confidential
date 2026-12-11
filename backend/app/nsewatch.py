@@ -47,7 +47,7 @@ def constituents() -> tuple[list[str], str]:
     cached = db.kv_get("nsewatch:list") or {}
     if cached.get("day") == _today() and cached.get("symbols"):
         return cached["symbols"], cached.get("source", "nse")
-    syms, src = [], "nse"
+    syms, src, by = [], "nse", {}
     for idx in INDICES:
         try:
             got = marketdata.nse_index_constituents(idx)
@@ -55,9 +55,19 @@ def constituents() -> tuple[list[str], str]:
             got = []
         if not got:
             got, src = FALLBACK[idx], "built-in list (NSE unreachable)"
+        by[idx] = got
         syms += [s for s in got if s not in syms]
-    db.kv_set("nsewatch:list", {"day": _today(), "symbols": syms, "source": src})
+    db.kv_set("nsewatch:list", {"day": _today(), "symbols": syms, "source": src, "byIndex": by})
     return syms, src
+
+
+BENCHMARKS = ("NIFTY", "BANKNIFTY")   # kept live too: each stock's intraday strength is measured against its index
+
+
+def benchmark_of(sym: str) -> str:
+    """The index a stock is compared with: BANKNIFTY for NIFTY BANK members, else NIFTY."""
+    by = (db.kv_get("nsewatch:list") or {}).get("byIndex") or FALLBACK
+    return "BANKNIFTY" if sym.upper() in (by.get("NIFTY BANK") or FALLBACK["NIFTY BANK"]) else "NIFTY"
 
 
 def enabled(get_account: Callable[[], dict]) -> bool:
@@ -81,6 +91,12 @@ def sync(ensure: Callable[[str], dict], get_account: Callable[[], dict]) -> dict
             db.set_spec(inst["id"], {**spec, "autoUpdate": want})
     if not on:
         return status()
+    for b in BENCHMARKS:
+        if not _stop.is_set():
+            try:
+                ensure(b)
+            except Exception as e:
+                _state["errors"][b] = str(e)[:200]
     for sym in syms:
         if _stop.is_set():
             break

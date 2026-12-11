@@ -34,16 +34,18 @@ def test_sync_creates_watched_instruments_and_the_switch_stops_them(monkeypatch)
         return main.db.get_instrument(iid)
     nsewatch._state.update(ready=[], errors={})
     st = nsewatch.sync(ensure, lambda: {"nseWatch": True})
-    assert made == ["AAA"] and st["ready"] == 1 and "BBB" in st["errors"]
+    # the two indices are loaded first (stocks are measured against them), but are not scan members
+    assert made == ["NIFTY", "BANKNIFTY", "AAA"] and st["ready"] == 1 and "BBB" in st["errors"]
+    assert nsewatch.benchmark_of("HDFCBANK") == "BANKNIFTY" and nsewatch.benchmark_of("TCS") == "NIFTY"
     inst = next(i for i in main.db.list_instruments() if i["key"] == "upstox:TEST_AAA|60")
     spec = main.db.get_spec(inst)
     assert spec["watch"] == "nse" and spec["session"] == "nse" and spec["pollSec"] == nsewatch.POLL_S and spec["autoUpdate"]
     assert nsewatch.symbol_of(spec) == "AAA"
     nsewatch.sync(ensure, lambda: {"nseWatch": False})                 # switched off: polling stops
     fresh = lambda: main.db.get_spec(main.db.get_instrument(inst["id"]))  # noqa: E731
-    assert fresh()["autoUpdate"] is False and made == ["AAA"]
+    assert fresh()["autoUpdate"] is False and made == ["NIFTY", "BANKNIFTY", "AAA"]
     nsewatch.sync(ensure, lambda: {"nseWatch": True})
-    assert fresh()["autoUpdate"] is True and made == ["AAA"]   # not loaded twice
+    assert fresh()["autoUpdate"] is True and made.count("AAA") == 1   # a stock is not loaded twice
     main.db.set_spec(inst["id"], {**fresh(), "autoUpdate": False})
     main.db.kv_set("nsewatch:list", None)
 

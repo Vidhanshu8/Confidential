@@ -384,14 +384,19 @@
     const badge = lock.status === 'exit' ? 'EXIT' : p.verdict === 'TAKE' || p.verdict === 'CONSIDER' ? (p.direction === 'LONG' ? 'BUY' : 'SELL') : lock.status === 'confirming' ? 'WAIT' : 'HOLD';
     chrome.runtime.sendMessage({ type: 'badge', action: badge }).catch(() => {});
     if (!settings.notify) return;
-    const key = `${lock.status}|${p.direction}|${p.entry}`;
+    const key = `${lock.status}|${p.direction}|${p.entry}|${lock.tp1Hit ? 1 : 0}`;
     if (key === lastAlerted) return;
-    if (lock.status === 'new') {
+    if (lock.status === 'active' && lock.tp1Hit && prev && prev.lock && !prev.lock.tp1Hit) {
+      lastAlerted = key;
+      chrome.runtime.sendMessage({ type: 'notify', action: `TP1 hit · ${p.direction}`, site: site.label || HOST,
+        price: `TP1 ${fmt(p.tp1)} · stop to breakeven ${fmt(p.entry)}`,
+        reason: 'Take half off; the rest runs on with the stop at breakeven.' }).catch(() => {});
+    } else if (lock.status === 'new') {
       lastAlerted = key;
       chrome.runtime.sendMessage({ type: 'notify', action: `${p.verdict} ${p.direction}`, site: site.label || HOST,
         price: `Entry ${fmt(p.entry)} · Stop ${fmt(p.stop)} · Target ${fmt(p.target)}`,
         reason: lastSize && lastSize.ok ? `Size ${fmtQty(lastSize)}` : (p.headline || '') }).catch(() => {});
-    } else if (['stopped', 'stopped-valid', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) && prev && prev.lock && ['active', 'new'].includes(prev.lock.status)) {
+    } else if (['stopped', 'stopped-valid', 'target', 'closed', 'invalidated', 'expired', 'exit'].includes(lock.status) && prev && prev.lock && ['active', 'new'].includes(prev.lock.status)) {
       lastAlerted = key;
       const urgent = lock.status === 'exit' || lock.status === 'invalidated';
       chrome.runtime.sendMessage({ type: 'notify', action: urgent ? `EXIT ${lock.direction || ''} NOW` : lock.status === 'stopped-valid' ? 'Stopped out, setup still valid' : `Setup ended (${lock.status})`, site: site.label || HOST,
@@ -792,11 +797,11 @@
     const tf = p.planSec ? (p.planSec >= 3600 ? p.planSec / 3600 + 'h' : p.planSec / 60 + 'm') : '';
     const title = exitNow ? `EXIT ${lock.direction || ''} NOW` : forming ? `FORMING ${lock.have}/${lock.need} · ${p.direction}` : `${p.verdict}${p.direction && live ? ' · ' + p.direction : ''}`;
     const status = lock.status === 'active'
-      ? `<div class="sub pos">Locked setup · ${lock.candles} of ${lock.maxAge} candles · now ${lock.progressR >= 0 ? '+' : ''}${(lock.progressR || 0).toFixed(2)}R</div>`
+      ? `<div class="sub pos">Locked setup · ${lock.candles} of ${lock.maxAge} candles · now ${lock.progressR >= 0 ? '+' : ''}${(lock.progressR || 0).toFixed(2)}R${lock.tp1Hit ? ` · <b>TP1 taken: half off, stop at breakeven ${fmt(p.entry)}</b>` : ''}</div>`
       : lock.status === 'new' ? '<div class="sub pos">New setup, confirmed on candle close</div>'
       : lock.status === 'stopped-valid' ? `<div class="sub warn-t" style="word-break:normal"><b>Stopped, but still valid.</b> ${esc(lock.reason || '')}</div>`
       : lock.status === 'hunted' ? `<div class="sub warn-t" style="word-break:normal">${esc(lock.reason || '')}</div>`
-      : ['stopped', 'target', 'invalidated', 'expired', 'exit'].includes(lock.status) ? `<div class="sub ${exitNow ? 'neg' : ''}">${exitNow ? 'Get out: ' : 'Last setup ended: '}${esc(lock.reason || lock.status)}</div>` : '';
+      : ['stopped', 'target', 'closed', 'invalidated', 'expired', 'exit'].includes(lock.status) ? `<div class="sub ${exitNow ? 'neg' : ''}">${exitNow ? 'Get out: ' : 'Last setup ended: '}${esc(lock.reason || lock.status)}</div>` : '';
     const ladder = (p.roles || []).map((r) => `<div class="sub rung"><b class="${r.status === 'ok' ? 'pos' : r.status === 'fail' ? 'neg' : r.status === 'wait' ? 'warn-t' : ''}">${r.status === 'ok' ? '✓' : r.status === 'wait' ? '…' : r.status === 'fail' ? '✗' : '○'}</b> ${esc(r.label)} ${esc(r.name)}: ${esc(r.detail)}</div>`).join('');
     const xr = p.exitRules;
     const exits = xr && p.direction && (live || lock.status === 'active')
@@ -809,7 +814,8 @@
     const lv = showLv
       ? `${preview ? `<div class="sub warn-t" style="margin-top:6px">Not a trade yet (${esc(p.verdict || 'WAIT')}): the levels below apply only if the setup confirms.</div>` : ''}
          <div class="lv ${forming || preview ? 'ghost' : ''}"><div>Entry (${p.direction === 'LONG' ? 'buy' : 'sell'})<br><b>${fmt(p.entry)}</b></div><div>Stop-loss<br><b class="neg">${fmt(p.stop)}</b></div><div>Target<br><b class="pos">${fmt(p.target ?? p.tp1)}</b></div></div>
-         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}${p.limitEntry != null ? ` · limit idea ${fmt(p.limitEntry)}` : ''}</div>`
+         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}${p.limitEntry != null ? ` · limit idea ${fmt(p.limitEntry)}` : ''}</div>
+         ${p.intraday && p.intraday.todayLimit != null ? `<div class="sub ${p.intraday.beyondToday ? 'warn-t' : ''}">Intraday: exit by ${esc(p.intraday.exitAt)} · today's realistic limit ≈ <b>${fmt(p.intraday.todayLimit)}</b>${p.intraday.beyondToday === 'tp1' ? ` · TP1 is beyond it: TP1 ${fmt(p.tp1)} / TP2 ${fmt(p.tp2)} need an overnight hold (your call, gap risk)` : p.intraday.beyondToday === 'tp2' ? ` · TP2 ${fmt(p.tp2)} is beyond it (overnight only)` : ''}</div>` : ''}`
       : poi && poi.lo != null
         ? `<div class="size">Watching <b>${esc(poi.kind)}</b> ${fmt(poi.lo)} – ${fmt(poi.hi)}${p.direction ? ` for a <b>${p.direction === 'LONG' ? 'buy' : 'sell'}</b>` : ''}. Entry, stop-loss and lot size appear when price gets there.</div>`
         : p.stage === 'data'

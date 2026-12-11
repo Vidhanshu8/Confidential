@@ -25,11 +25,14 @@ def timeframes(base_sec: int, max_higher: int = 3) -> list[int]:
     return [base_sec] + higher[:max_higher]
 
 
-def resample(candles: list[dict], tf_sec: int) -> list[dict]:
+def resample(candles: list[dict], tf_sec: int, anchor_ms: int = 0) -> list[dict]:
+    """anchor_ms: any time a bucket must start at (e.g. a session open), so 1h candles of a market opening at 9:15
+    run 9:15-10:15 instead of starting on the UTC hour. 0 = buckets on the epoch grid."""
     ms = tf_sec * 1000
+    off = anchor_ms % ms if anchor_ms else 0
     out: list[dict] = []
     for c in candles:
-        b = (c["t"] // ms) * ms
+        b = ((c["t"] - off) // ms) * ms + off
         v = c.get("v")
         if out and out[-1]["t"] == b:
             x = out[-1]

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from . import intraday as intra
 from .guard import GUARD_DEFAULTS, hunt_proof_stop
 from .levels import key_levels, raided
 from .mtf import MIN_TF_CANDLES, analyze_tf, tf_label
@@ -54,11 +55,11 @@ def role_tfs(base_sec: int, roles: Optional[dict] = None) -> dict:
     return out
 
 
-def _series(candles: list[dict], base_sec: int, tf: int, bars: int) -> list[dict]:
+def _series(candles: list[dict], base_sec: int, tf: int, bars: int, anchor: int = 0) -> list[dict]:
     if tf <= base_sec:
         return candles[-bars:]
     need = (bars + 2) * (tf // base_sec)
-    return closed_resample(candles[-need:], base_sec, tf)[-bars:]
+    return closed_resample(candles[-need:], base_sec, tf, anchor)[-bars:]
 
 
 def _last_atr(a: dict, price: float) -> float:
@@ -105,6 +106,10 @@ def early_exit(direction: str, rules: Optional[dict], path: list[dict]) -> Optio
             return {"t": c["t"], "exit": c["c"], "reason": f"a {tf_label(csec)} candle closed "
                                                             f"{'below' if d > 0 else 'above'} the 15m extreme {cl:.6g} "
                                                             "(a close, not a wick: the level really broke)"}
+        xb = rules.get("exitBy")
+        if xb and c["t"] + esec * 1000 >= xb:
+            return {"t": c["t"], "exit": c["c"], "time": True,
+                    "reason": f"intraday exit at {intra.hhmm(intra.ist_min(xb))} IST: nothing is held overnight"}
         rng = c["h"] - c["l"]
         if atr and rng >= DISPLACE_ATR * atr and (c["c"] - c["o"]) * d < 0 and abs(c["c"] - c["o"]) >= 0.6 * rng:
             return {"t": c["t"], "exit": c["c"], "reason": f"a {rng / atr:.1f}x ATR displacement candle against the "
@@ -115,10 +120,15 @@ def early_exit(direction: str, rules: Optional[dict], path: list[dict]) -> Optio
 def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, book: Optional[dict] = None,
                   flow: Optional[dict] = None, weights: Optional[dict] = None, fee_pct: Optional[float] = None,
                   slip_pct: float = 0.0, guard: Optional[dict] = None, roles: Optional[dict] = None,
-                  now_ms: Optional[int] = None, smt: Optional[dict] = None) -> dict:
+                  now_ms: Optional[int] = None, smt: Optional[dict] = None, session_anchor_ms: int = 0,
+                  intraday: Optional[dict] = None) -> dict:
     """Same arguments and plan shape as plan.build_plan, plus role timeframes. now_ms drops a forming base candle.
-    smt: {"label", "candles", "baseSec"} of a correlated market (ETH for BTC, silver for gold...) for SMT divergence."""
-    wt = {**W, **ICT_W, **(weights or {})}
+    smt: {"label", "candles", "baseSec"} of a correlated market (ETH for BTC, silver for gold...) for SMT divergence.
+    session_anchor_ms: a session open (e.g. NSE 9:15 IST) that higher-timeframe candles start from; 0 = UTC grid.
+    intraday: {"cfg": intraday.config(acc), "index": {"label", "candles"} or None} for Indian markets on the Trading
+    tab: entry window, 15:15 exit, targets reachable today, intraday context checks (see intraday.py)."""
+    ax = int(session_anchor_ms or 0)
+    wt = {**W, **ICT_W, **intra.W, **(weights or {})}
     g = {**GUARD_DEFAULTS, **(guard or {})}
     if book is None and flow and flow.get("book"):
         book = flow["book"]
@@ -136,21 +146,33 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if not candles:
         plan["headline"] = "No candles yet."
         return plan
-    A = {k: analyze_tf(_series(candles, base_sec, tf, BARS[k]), tf, s) for k, tf in tfs.items()}
+    idy = None
+    if intraday:
+        t_now = now_ms if now_ms is not None else candles[-1]["t"] + base_sec * 1000
+        cfg = {**intra.DEFAULTS, **(intraday.get("cfg") or {})}
+        idy = {"cfg": cfg, "now": t_now, "open": intra.in_window(t_now, cfg),
+               "exitBy": intra.exit_by_ms(t_now, cfg["exitMin"]),
+               "ctx": intra.context(candles, t_now, intraday.get("index"))}
+        plan["intraday"] = {"window": f"{intra.hhmm(cfg['fromMin'])}-{intra.hhmm(cfg['toMin'])}",
+                            "exitAt": intra.hhmm(cfg["exitMin"]), "open": idy["open"], "exitBy": idy["exitBy"]}
+        if not idy["open"]:
+            plan["warnings"].append(f"Intraday: new entries only {plan['intraday']['window']} IST on market days; "
+                                    f"everything is closed by {plan['intraday']['exitAt']}.")
+    A = {k: analyze_tf(_series(candles, base_sec, tf, BARS[k], ax), tf, s) for k, tf in tfs.items()}
     bias_key = "bias"
     if not A["bias"]["summary"]["enough"]:  # not enough 4h history: fall back to 1h, say so
         alt = max(tfs["levels"], 3600)
         if alt < tfs["bias"]:
-            a1 = analyze_tf(_series(candles, base_sec, alt, BARS["bias"]), alt, s)
+            a1 = analyze_tf(_series(candles, base_sec, alt, BARS["bias"], ax), alt, s)
             if a1["summary"]["enough"]:
                 plan["warnings"].append(f"Only {A['bias']['summary']['candles']} closed {tf_label(tfs['bias'])} candles: "
                                         f"bias is read from {tf_label(alt)} until there are {MIN_TF_CANDLES}. Load more "
-                                        "history for a proper 4h bias.")
+                                        f"history for a proper {tf_label(tfs['bias'])} bias.")
                 A["bias"] = a1
     S = {k: a["summary"] for k, a in A.items()}
     plan["mtf"] = [S[k] for k in ("entry", "confirm", "levels", "bias")]
     E, C, L, B = A["entry"], A["confirm"], A["levels"], A["bias"]
-    ec, cc, lc = (_series(candles, base_sec, tfs[k], BARS[k]) for k in ("entry", "confirm", "levels"))
+    ec, cc, lc = (_series(candles, base_sec, tfs[k], BARS[k], ax) for k in ("entry", "confirm", "levels"))
     plan["smc"] = _overlay(L["smc"])
     plan["confirmEvents"] = [{k: e[k] for k in ("t", "type", "dir", "level")} for e in C["smc"]["events"][-8:]]
     plan["t"] = ec[-1]["t"] if ec else plan["t"]
@@ -203,7 +225,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     # ---------------------------------------------------------------- chart patterns (15m and 1h, closed candles)
     pats = []
     for ptf in sorted({tfs["levels"], max(tfs["levels"], 3600)}):
-        pats += detect_patterns(_series(candles, base_sec, ptf, 220), tf_label(ptf))["patterns"]
+        pats += detect_patterns(_series(candles, base_sec, ptf, 220, ax), tf_label(ptf))["patterns"]
     plan["patterns"] = pats
     fresh = [x for x in pats if x["status"] == "confirmed" and x["dir"] and x["barsAgo"] <= 12]
     with_us = [x for x in fresh if x["dir"] == bias]
@@ -273,7 +295,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
               "no internal swing taken on the way in")
     else:
         check("inducement", "Inducement", False, "no structure break to measure from", available=False)
-    smt_res = _smt(lc, smt, tfs["levels"], long_) if smt else None
+    smt_res = _smt(lc, smt, tfs["levels"], long_, ax) if smt else None
     if smt_res is not None:
         check("smt", f"SMT divergence with {smt['label']}", smt_res["ok"], smt_res["detail"])
     else:
@@ -510,6 +532,38 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     plan["targetPlan"] = {"tp1": "nearest liquidity", "tp2": "external liquidity" if ext else "next liquidity"}
     if (tp2 - tp1) * d <= 0:
         tp2 = tp1 + d * risk
+    id_gates = []
+    if idy:
+        # Intraday: the trade must be able to pay before the 15:15 exit, and it never outlives it.
+        for xr in [plan["exitRules"], *(v["exitRules"] for v in styles.values())]:
+            xr["exitBy"] = idy["exitBy"]
+        rc = intra.reach(idy["ctx"], price, long_, eatr, idy["now"], idy["exitBy"])
+        plan["intraday"]["reach"] = rc
+        plan["intraday"]["beyondToday"] = None
+        if rc:
+            # Targets beyond today's realistic move are not hidden: the setup is shown with today's limit, and the
+            # full targets stay as the levels of an overnight trade, should you choose to hold one.
+            lim = price + d * rc["dist"]
+            ex_at = plan["intraday"]["exitAt"]
+            plan["intraday"]["todayLimit"] = lim
+            if (tp1 - price) * d > rc["dist"]:
+                plan["intraday"]["beyondToday"] = "tp1"
+                plan["warnings"].append(
+                    f"Beyond today: TP1 {tp1:.6g} is further than price usually travels in the {rc['minutes']} min left "
+                    f"before {ex_at} (about {lim:.6g}). Intraday, expect to exit near {lim:.6g} or at {ex_at}. As an "
+                    f"overnight trade (your choice, gap risk): stop {stop:.6g}, TP1 {tp1:.6g}, TP2 {tp2:.6g}.")
+            elif (tp2 - price) * d > rc["dist"]:
+                plan["intraday"]["beyondToday"] = "tp2"
+                plan["warnings"].append(
+                    f"TP2 {tp2:.6g} is beyond today's realistic move (about {lim:.6g} by {ex_at}). Intraday: take TP1, "
+                    f"then exit the rest near {lim:.6g} or at {ex_at}. Holding overnight for TP2 is your call (gap risk).")
+        if not idy["open"]:
+            id_gates.append(f"outside the intraday entry window ({plan['intraday']['window']} IST)")
+        for k, label, ok, detail, avail in intra.checks(idy["ctx"], price, long_, tp1):
+            check(k, label, ok, detail, available=avail)
+        for x in checks:
+            if x["key"] in intra.NY_KEYS:
+                x.update(ok=None, detail="New York session check: not used on the NSE")
     rr1, rr2 = (tp1 - price) * d / risk, (tp2 - price) * d / risk
     target, rr = (tp1, rr1) if rr1 - cost_r >= min_rr else (tp2, rr2)
     opp = [(z, k) for k, zs in (("order block", lsm["orderBlocks"]), ("breaker", lsm["breakers"]),
@@ -535,6 +589,7 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
     if rr - cost_r < min_rr:
         gates.append(f"reward/risk {rr - cost_r:.2f}" + (" after costs" if cost_r else "") + f" is below your minimum "
                      f"{min_rr:g} (price already ran from the level, or liquidity is close)")
+    gates += id_gates
     if against_us:
         x = against_us[0]
         gates.append(f"a confirmed {x['name'].lower()} on {x['tf']} points the other way (trigger {x['level']:.6g})"
@@ -563,6 +618,11 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
         f"Exit if an opposite {cl} CHoCH prints. The confirmation that put you in is gone.",
         f"Take 50% at TP1 {tp1:.6g} ({rr1:.1f}R), move the stop to breakeven, trail behind {cl} swings to TP2 {tp2:.6g} ({rr2:.1f}R).",
     ]
+    if idy:
+        lim = plan["intraday"].get("todayLimit")
+        plan["management"].append(f"Intraday: close whatever is left by {plan['intraday']['exitAt']} IST, target or "
+                                  "not" + (f"; today's realistic limit is about {lim:.6g}" if lim is not None else "")
+                                  + ". Holding past it is an overnight trade: your decision, with gap risk.")
     for v in styles.values():
         v["risk"] = (v["entry"] - v["stop"]) * d
         v["rr"] = (target - v["entry"]) * d / v["risk"] if v["risk"] > 0 else None
@@ -577,13 +637,16 @@ def build_topdown(candles: list[dict], base_sec: int, s, min_rr: float = 2.0, bo
                                                  "Half size.")
     else:
         plan.update(verdict="NO TRADE", headline=f"{side} entry triggered but confluence is low ({score}/100). Pass.")
+    if idy and plan["intraday"].get("beyondToday") == "tp1" and plan["verdict"] in ("TAKE", "CONSIDER"):
+        plan["headline"] += (f" TP1 is unlikely before {plan['intraday']['exitAt']}: today's limit is about "
+                             f"{plan['intraday']['todayLimit']:.6g}; the full targets need an overnight hold.")
     return plan
 
 
-def _smt(lc: list[dict], smt: dict, tf: int, long_: bool) -> Optional[dict]:
+def _smt(lc: list[dict], smt: dict, tf: int, long_: bool, anchor: int = 0) -> Optional[dict]:
     """SMT divergence on the levels timeframe: of two correlated markets, one sweeps its prior low (high) while the
     other holds it. That split shows the sweep was a liquidity grab, not real selling (buying)."""
-    other = _series(smt.get("candles") or [], int(smt.get("baseSec") or tf), tf, BARS["levels"]) \
+    other = _series(smt.get("candles") or [], int(smt.get("baseSec") or tf), tf, BARS["levels"], anchor) \
         if int(smt.get("baseSec") or tf) <= tf else []
     w = TAP_WINDOW
     ot = {c["t"]: c for c in other}

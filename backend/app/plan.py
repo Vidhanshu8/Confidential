@@ -51,12 +51,13 @@ def resample_tail(candles: list[dict], base_sec: int, tf: int, bars: int = HTF_W
     return resample(candles[-need:], tf)[1:][-bars:]
 
 
-def closed_resample(candles: list[dict], base_sec: int, tf: int) -> list[dict]:
+def closed_resample(candles: list[dict], base_sec: int, tf: int, anchor_ms: int = 0) -> list[dict]:
     """Resample to `tf` and drop the last bucket unless its final base candle has arrived: a plan built on a forming
-    candle changes with every tick, which is exactly the flip-flopping a trader can't act on."""
+    candle changes with every tick, which is exactly the flip-flopping a trader can't act on. anchor_ms: see
+    mtf.resample (session-aligned buckets)."""
     if tf <= base_sec or not candles:
         return candles
-    out = resample(candles, tf)
+    out = resample(candles, tf, anchor_ms)
     if out and candles[-1]["t"] < out[-1]["t"] + tf * 1000 - base_sec * 1000:
         out = out[:-1]
     return out
@@ -410,6 +411,36 @@ def evaluate_outcome(direction: str, entry_t: int, stop: float, target: float, e
             r = (k["c"] - entry) * d / risk if risk else 0
             return {"status": "expired", "closedT": k["t"], "exit": k["c"], "r": r}
     return None
+
+
+def evaluate_with_partial(direction: str, entry_t: int, stop: float, tp1: Optional[float], target: float,
+                          entry: float, later: list[dict], max_candles: int = 200) -> Optional[dict]:
+    """Grade a setup the way the panel's lock follows it: when TP1 is a partial (the target lies beyond it) and trades
+    before the stop, half is banked there and the rest runs with the stop at breakeven. Without that, a trade that
+    reached TP1 and then reversed would count as a full -1R loss. r is in units of the original risk."""
+    res = evaluate_outcome(direction, entry_t, stop, target, entry, later, max_candles)
+    d = 1 if direction == "LONG" else -1
+    risk = abs(entry - stop)
+    if tp1 is None or not risk or (target - tp1) * d <= 0:
+        return res
+    hit, seen = None, 0
+    for k in later:
+        if k["t"] <= entry_t:
+            continue
+        seen += 1
+        if seen > max_candles or ((k["l"] <= stop) if d > 0 else (k["h"] >= stop)):
+            break
+        if (k["h"] >= tp1) if d > 0 else (k["l"] <= tp1):
+            hit = k
+            break
+    if hit is None:
+        return res
+    rest = evaluate_outcome(direction, hit["t"], entry, target, entry, later, max(1, max_candles - seen))
+    if rest is None:
+        return None
+    r = 0.5 * (tp1 - entry) * d / risk + 0.5 * (rest["exit"] - entry) * d / risk
+    return {"status": "win" if r > 0 else "loss", "closedT": rest["closedT"],
+            "exit": rest["exit"], "r": r, "tp1Hit": True}
 
 
 def evaluate_managed(direction: str, entry_t: int, stop: float, tp1: float, tp2: float, entry: float,

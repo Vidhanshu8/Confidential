@@ -234,7 +234,7 @@
     if (paperTimer) clearInterval(paperTimer);
     paperTimer = setInterval(refreshPaper, PAPER_MS);
     if (bookTimer) clearInterval(bookTimer);
-    bookTimer = site.bidsSelector && site.asksSelector ? setInterval(sampleBook, BOOK_MS) : null;
+    bookTimer = site.bidsSelector && (site.asksSelector || site.bookBoth) ? setInterval(sampleBook, BOOK_MS) : null;
     sync(candles.slice()); // idempotent: backend upserts by timestamp
     sample();
     analyzeAndRender();
@@ -254,31 +254,76 @@
     }
   };
 
-  /** Read [price, qty] rows from an order-book side container. Works with tables, lists and div grids. */
-  function readRows(el) {
-    if (!el) return [];
+  // ---------- order book reading ----------
+  // Rows can carry extra columns (Kite: Bid | Orders | Qty), or both sides in one row (Bid | Orders | Qty | Offer |
+  // Orders | Qty), or each side in its own table. In every row the price is the number nearest the live price and the
+  // quantity is the largest of the others: a level's quantity is never below its order count.
+  const numsIn = (t) => String(t || '').split(/[\s|]+/).map(parsePrice).filter((v) => v !== null && v >= 0);
+  const nearPx = (v) => !lastPrice || Math.abs(v / lastPrice - 1) < 0.1;
+  function bookLevel(ns) {
+    if (ns.length < 2) return null;
+    let pi = 0;
+    if (lastPrice) ns.forEach((v, i) => { if (Math.abs(v - lastPrice) < Math.abs(ns[pi] - lastPrice)) pi = i; });
+    if (!nearPx(ns[pi])) return null;              // a "Total" row or a header, not a price level
+    const rest = ns.filter((_, i) => i !== pi);
+    return [ns[pi], Math.max(...rest)];
+  }
+  const headText = (el) => {
+    const h = el.querySelector('thead') || (el.querySelector('th') && el.querySelector('th').closest('tr'));
+    return ((h && h.innerText) || '').slice(0, 300);
+  };
+  const asksFirst = (t) => /offer|ask|sell/i.test(t) && (!/bid|buy/i.test(t) || t.search(/offer|ask|sell/i) < t.search(/bid|buy/i));
+  /** { bids, asks, both }: one side's levels (in bids), or both sides when the container holds both. */
+  function readBook(el) {
+    const none = { bids: [], asks: [], both: false };
+    if (!el || !el.children) return none;
     let node = el;
     while (node.children.length === 1) node = node.children[0];
-    if (node.tagName === 'TABLE' && node.tBodies[0]) node = node.tBodies[0];
-    const rows = [];
-    for (const row of Array.from(node.children).slice(0, 60)) {
-      const nums = (row.innerText || row.textContent || '')
-        .split(/[\s|]+/)
-        .map(parsePrice)
-        .filter((v) => v !== null && v >= 0);
-      if (nums.length < 2) continue;
-      let [a, b] = nums;
-      // Columns can be price/size or size/price; the one closer to the live price is the price.
-      if (lastPrice && Math.abs(b - lastPrice) < Math.abs(a - lastPrice)) [a, b] = [b, a];
-      rows.push([a, b]);
+    const tables = node.tagName === 'TABLE' ? [] : [...node.querySelectorAll('table')];
+    if (tables.length === 2) {                     // bid table and offer table side by side
+      const side = (t) => [...(t.tBodies[0] || t).rows].slice(0, 60).map((r) => bookLevel(numsIn(r.innerText))).filter(Boolean);
+      const a = side(tables[0]), b = side(tables[1]);
+      return asksFirst(headText(tables[0])) ? { bids: b, asks: a, both: true } : { bids: a, asks: b, both: true };
     }
-    return rows;
+    const rows = node.tagName === 'TABLE' ? [...(node.tBodies[0] || node).rows] : [...node.children];
+    const sets = rows.slice(0, 60).map((r) => numsIn(r.innerText || r.textContent)).filter((s) => s.length >= 2);
+    const wide = sets.filter((s) => s.length >= 4 && s.filter(nearPx).length >= 2);
+    if (wide.length >= 2 && wide.length * 2 >= sets.length) {   // both sides in each row
+      const bids = [], asks = [];
+      for (const s of wide) {
+        const h = Math.floor(s.length / 2);
+        const l = bookLevel(s.slice(0, h)), r = bookLevel(s.slice(h));
+        if (l) bids.push(l);
+        if (r) asks.push(r);
+      }
+      return asksFirst(headText(node)) ? { bids: asks, asks: bids, both: true } : { bids, asks, both: true };
+    }
+    return { bids: sets.map(bookLevel).filter(Boolean), asks: [], both: false };
+  }
+  const bookRows = (bk) => (bk.both ? Math.min(bk.bids.length, bk.asks.length) : bk.bids.length);
+
+  // Volume figures: "6,48,77,435", "Vol 12.3M", "1.2 Cr", "45.6K". With a label and several numbers, the largest is
+  // the volume (prices and counts beside it are far smaller).
+  const VOL_X = { k: 1e3, m: 1e6, b: 1e9, l: 1e5, lac: 1e5, lakh: 1e5, lakhs: 1e5, cr: 1e7, crore: 1e7 };
+  function parseVol(text) {
+    let best = null;
+    for (const m of String(text || '').matchAll(/(\d[\d,.' ]*)\s*(k|m|b|l|lac|lakhs?|cr|crore)?(?![a-z])/gi)) {
+      const v = parsePrice(m[1].trim());
+      if (v == null) continue;
+      const x = v * (m[2] ? VOL_X[m[2].toLowerCase()] || 1 : 1);
+      if (best == null || x > best) best = x;
+    }
+    return best;
   }
 
   function sampleBook() {
     if (!site || !site.bidsSelector) return;
-    const bids = readRows(q(site.bidsSelector));
-    const asks = readRows(q(site.asksSelector));
+    let bids, asks;
+    if (site.bookBoth) ({ bids, asks } = readBook(q(site.bidsSelector)));
+    else {
+      bids = readBook(q(site.bidsSelector)).bids;
+      asks = readBook(q(site.asksSelector)).bids;
+    }
     if (bids.length < 2 || asks.length < 2) {
       lastBook = { levels: 0, imbalance: null };
       return;
@@ -328,7 +373,7 @@
     let vol = null;
     if (site.volSelector) {
       const ve = q(site.volSelector);
-      vol = ve ? parsePrice(ve.textContent) : null;
+      vol = ve ? parseVol(ve.textContent) : null;
       lastVol = vol;
     }
     const ms = settings.candleSec * 1000;
@@ -415,9 +460,9 @@
   // ---------- picker ----------
   const PICK = {
     price: { tip: 'Click to watch price', hint: 'Hover over the <b>live price</b> on the page and click it.' },
-    volume: { tip: 'Click to read volume', hint: 'Hover over the <b>volume</b> figure (day volume or current-bar volume) and click it.' },
-    bids: { tip: 'Click to use as BIDS', hint: 'Click the container holding the <b>bid (buy) rows</b> of the order book. Pick the whole list, not one row.' },
-    asks: { tip: 'Click to use as ASKS', hint: 'Now click the container holding the <b>ask (sell) rows</b>.' },
+    volume: { tip: 'Click to read volume', hint: 'Hover over the <b>volume</b> figure (day volume or current-bar volume) and click it. In Kite, use <b>Volume</b> in the market depth: the chart is a separate frame the extension cannot read. 12.3M / 1.2 Cr style figures are understood. Use ↑ / ↓ if the box misses the number.' },
+    bids: { tip: 'Click to use this order book', hint: 'Hover any price in the <b>order book / market depth</b> (bid side) and click. The whole block is picked for you; extra columns such as Orders are fine, and if bids and offers sit in one block both are read at once. Use ↑ / ↓ to widen or narrow the box.' },
+    asks: { tip: 'Click to use as ASKS', hint: 'Now hover any price on the <b>offer (sell) side</b> and click.' },
   };
 
   function startPicker(target = 'price') {
@@ -438,40 +483,71 @@
       e.preventDefault();
       e.stopImmediatePropagation();
     };
+    const isBook = target === 'bids' || target === 'asks';
+    const read = (el) => (target === 'volume' ? parseVol(el.textContent) : parsePrice(el.textContent));
+    // What the pointer is on: overlays, tooltips and wrappers often sit on top of the number (Kite does this), so
+    // look through everything under the pointer for the smallest element that shows a number. For the order book,
+    // climb from the hovered cell to the nearest container that holds at least 2 price levels.
+    const auto = (e) => {
+      if (isBook) {
+        for (let n = e.target, i = 0; n && n !== document.body && i < 12; n = n.parentElement, i++) if (bookRows(readBook(n)) >= 2) return n;
+        return e.target;
+      }
+      const stack = document.elementsFromPoint(e.clientX, e.clientY).filter((x) => x !== box && x !== tip && !(ui && x === ui.host));
+      return stack.find((x) => (x.innerText || x.textContent || '').trim().length <= 40 && read(x) !== null) || e.target;
+    };
+    let cur = null, base = null, path = [];   // path: elements below cur, so ↓ can step back down
+    const show = (x, y) => {
+      if (!cur) return;
+      const r = cur.getBoundingClientRect();
+      Object.assign(box.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+      const keys = ' · ↑ ↓ to widen / narrow';
+      if (cur.tagName === 'IFRAME') tip.textContent = 'This is inside an embedded frame (e.g. the chart), which the extension cannot read. Pick the value from the page around it (in Kite: the market depth).';
+      else if (isBook) {
+        const bk = readBook(cur), n = bookRows(bk);
+        tip.textContent = n >= 2 ? `${PICK[target].tip}: ${bk.both ? `bids and asks, ${n} levels each` : `${n} levels`}${keys}` : `No order-book rows here. Hover a price in the book${keys}`;
+      } else {
+        const p = read(cur);
+        tip.textContent = p === null ? `No number here${keys}` : `${PICK[target].tip}: ${p.toLocaleString()}${keys}`;
+      }
+      if (x != null) {
+        tip.style.left = Math.min(x + 12, innerWidth - 330) + 'px';
+        tip.style.top = Math.min(y + 16, innerHeight - 30) + 'px';
+      }
+    };
     const over = (e) => {
       if (isOurs(e)) return;
-      const el = e.target;
-      const r = el.getBoundingClientRect();
-      Object.assign(box.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
-      if (target === 'bids' || target === 'asks') {
-        const n = readRows(el).length;
-        tip.textContent = n >= 2 ? `${PICK[target].tip}: ${n} rows found` : 'No order-book rows here. Hover the whole list';
-      } else {
-        const p = parsePrice(el.textContent);
-        tip.textContent = p === null ? 'No number here' : `${PICK[target].tip}: ${p}`;
-      }
-      tip.style.left = Math.min(e.clientX + 12, innerWidth - 330) + 'px';
-      tip.style.top = Math.min(e.clientY + 16, innerHeight - 30) + 'px';
+      const a = auto(e);
+      if (a !== base) { base = cur = a; path = []; }
+      show(e.clientX, e.clientY);
     };
     const click = async (e) => {
       if (isOurs(e)) return;
       block(e);
-      const el = e.target;
-      if (target === 'bids' || target === 'asks') {
-        if (readRows(el).length < 2) {
-          tip.textContent = 'Need a container with at least 2 rows of price + quantity.';
+      const el = cur || auto(e);
+      if (isBook) {
+        const bk = readBook(el);
+        if (bookRows(bk) < 2) {
+          tip.textContent = 'Need at least 2 order-book rows with a price and a quantity. Press ↑ to take a larger area.';
           return;
         }
         stop();
         site[target + 'Selector'] = cssPath(el);
+        if (target === 'bids') {
+          site.bookBoth = bk.both;
+          if (bk.both) site.asksSelector = null;
+          else {
+            await set('local', { [SITE_KEY]: site });
+            return startPicker('asks');
+          }
+        }
         await set('local', { [SITE_KEY]: site });
-        if (target === 'bids') return startPicker('asks');
-        notice = 'Order book connected. Snapshots go to the dashboard every 3s.';
+        notice = `Order book connected${site.bookBoth ? ' (bids and asks from one block)' : ''}. Snapshots go to the dashboard every 3s.`;
         startWatching();
         return;
       }
-      if (parsePrice(el.textContent) === null) {
-        tip.textContent = 'That element has no number.';
+      if (read(el) === null) {
+        tip.textContent = 'That element has no number. Press ↑ / ↓ to try the area around it.';
         return;
       }
       stop();
@@ -493,6 +569,11 @@
         block(e);
         stop();
         render();
+      } else if (cur && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        block(e);
+        if (e.key === 'ArrowUp' && cur.parentElement && cur.parentElement !== document.body) { path.push(cur); cur = cur.parentElement; }
+        if (e.key === 'ArrowDown') cur = path.length ? path.pop() : cur.firstElementChild || cur;
+        show();
       }
     };
     const evs = { mouseover: over, click, keydown: key, mousedown: block, mouseup: block, pointerdown: block, pointerup: block };
@@ -585,13 +666,23 @@
     root.innerHTML = `
       <style>
         :host{all:initial}
-        .p{position:relative;width:300px;min-width:260px;max-width:calc(100vw - 16px);min-height:160px;display:flex;flex-direction:column;max-height:calc(100vh - 32px);font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:#111827;border:1px solid #374151;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);overflow:hidden}
-        .h{flex:none;display:flex;align-items:center;gap:6px;padding:8px 10px;background:#1f2937;cursor:move;user-select:none}
-        .h b{flex:1;font-size:13px}
-        .h button{background:none;border:0;color:#9ca3af;font-size:16px;cursor:pointer;padding:0 4px}
-        .h button:hover{color:#fff}
-        .b{padding:10px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b5563 transparent}
-        .b::-webkit-scrollbar{width:8px}.b::-webkit-scrollbar-thumb{background:#4b5563;border-radius:4px}.b::-webkit-scrollbar-track{background:transparent}
+        .p{--bg:#0f1521;--bg2:#161e2c;--bg3:#1e293b;--line:#263247;--tx:#e5e7eb;--tx2:#9aa4b2;--tx3:#6b7585;--up:#4ade80;--dn:#f87171;--wn:#fbbf24;--ac:#3b82f6;
+          position:relative;width:320px;min-width:260px;max-width:calc(100vw - 16px);min-height:160px;display:flex;flex-direction:column;max-height:calc(100vh - 32px);
+          font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--tx);background:var(--bg);border:1px solid var(--line);border-radius:12px;
+          box-shadow:0 12px 40px rgba(0,0,0,.5);overflow:hidden;container-type:inline-size;container-name:p}
+        .h{flex:none;display:flex;align-items:center;gap:8px;padding:7px 6px 7px 12px;background:var(--bg2);border-bottom:1px solid var(--line);cursor:move;user-select:none}
+        .h .ttl{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.25}
+        .h .nm{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .h .st{font-size:10.5px;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .h .hp{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+        .h .hv{font-size:10.5px;font-weight:700;border-radius:999px;padding:2px 8px;white-space:nowrap;color:#fff;background:var(--tone)}
+        .h .hv:empty{display:none}
+        .h button{background:none;border:0;color:var(--tx2);font-size:16px;line-height:1;cursor:pointer;width:26px;height:26px;border-radius:6px;flex:none}
+        .h button:hover{background:var(--bg3);color:#fff}
+        .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--tx3);margin-right:5px;vertical-align:1px}
+        .dot.ok{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.18)}.dot.bad{background:#ef4444}
+        .b{padding:10px 12px 12px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#3b475c transparent}
+        .b::-webkit-scrollbar{width:8px}.b::-webkit-scrollbar-thumb{background:#3b475c;border-radius:4px}.b::-webkit-scrollbar-track{background:transparent}
         .min .b{display:none}
         .min .rz{display:none}
         .p.min{height:auto !important;min-height:0}
@@ -605,51 +696,92 @@
         .rz:hover{background-color:rgba(79,140,255,.25)}
         .p.resizing .tools iframe,.p.resizing{user-select:none}
         .p.resizing .tools iframe{pointer-events:none}
-        .sub{color:#9ca3af;font-size:11px;overflow-wrap:anywhere}
-        .price{font-size:20px;font-weight:600;margin:4px 0}
-        .sig{border-radius:8px;padding:8px;text-align:center;font-size:18px;font-weight:700;color:#fff;margin:8px 0 4px}
-        .sc{text-align:center;font-size:11px;color:#9ca3af}
+        b{font-weight:650}
+        .sub{color:var(--tx2);font-size:11.5px;overflow-wrap:anywhere}
+        .sec{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--tx3);margin:12px 0 4px}
+        .sec:first-child{margin-top:2px}
+        .t-long{--tone:#16a34a}.t-short{--tone:#dc2626}.t-wait{--tone:#d97706}.t-exit{--tone:#ef4444}.t-none{--tone:#4b5563}
+        .card{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:10px;margin:6px 0}
+        .vcard{border-left:4px solid var(--tone);background:linear-gradient(100deg,color-mix(in srgb,var(--tone) 22%,var(--bg2)),var(--bg2) 75%)}
+        .vrow{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+        .vt{font-size:18px;font-weight:800;letter-spacing:.01em;color:#fff}
+        .vm{margin-left:auto;font-size:11px;color:var(--tx2);font-variant-numeric:tabular-nums}
+        .vh{font-size:12.5px;color:#d6dae1;margin-top:6px;word-break:normal}
+        .vcard .sub{margin-top:4px;word-break:normal}
+        .meter{position:relative;height:5px;border-radius:3px;background:rgba(255,255,255,.08);margin:8px 0 2px}
+        .meter i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--tone)}
+        .meter u{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;background:var(--tx2);border-radius:1px}
+        .steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:8px 0 4px}
+        .step{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:4px 6px;font-size:10.5px;color:var(--tx3);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .step b{display:block;font-size:11.5px;color:var(--tx2);overflow:hidden;text-overflow:ellipsis}
+        .step.ok{border-color:rgba(74,222,128,.35)}.step.ok b{color:var(--tx)}.step.ok b::before{content:"✓ ";color:var(--up)}
+        .step.wait{border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.07)}.step.wait b{color:var(--wn)}
+        .step.fail{border-color:rgba(248,113,113,.5)}.step.fail b::before{content:"✗ ";color:var(--dn)}
+        .step-d{word-break:normal;margin:2px 0}
+        .lvg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:8px 0 4px}
+        @container p (min-width:440px){.lvg{grid-template-columns:repeat(4,minmax(0,1fr))}}
+        .lc{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:6px 8px;min-width:0}
+        .lc .k{font-size:10px;color:var(--tx2);text-transform:uppercase;letter-spacing:.05em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .lc .v{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff}
+        .lc .d{font-size:10.5px;color:var(--tx3);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .lc.sl{border-color:rgba(248,113,113,.35)}.lc.sl .v{color:var(--dn)}
+        .lc.tp{border-color:rgba(74,222,128,.3)}.lc.tp .v{color:var(--up)}
+        .rail{position:relative;height:26px;margin:6px 6px 4px}
+        .rail .tr{position:absolute;left:0;right:0;top:6px;height:4px;border-radius:2px;background:var(--bg3)}
+        .rail .tr i{position:absolute;top:0;bottom:0}.rail .tr .rd{background:rgba(248,113,113,.55);border-radius:2px 0 0 2px}.rail .tr .gr{background:rgba(74,222,128,.5);border-radius:0 2px 2px 0}
+        .rail .mk{position:absolute;top:0;transform:translateX(-50%);font-size:9.5px;color:var(--tx3);padding-top:12px;white-space:nowrap}
+        .rail .mk::before{content:"";position:absolute;left:50%;top:3px;width:2px;height:10px;margin-left:-1px;background:var(--tx3);border-radius:1px}
+        .rail .mk.sl::before{background:var(--dn)}.rail .mk.tp::before{background:var(--up)}.rail .mk.en::before{background:#e5e7eb}
+        .rail .now{position:absolute;top:3px;width:10px;height:10px;margin-left:-5px;border-radius:50%;background:#fff;box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--ac)}
         ul{margin:8px 0;padding-left:16px}
         li{margin:2px 0}
-        .pos{color:#4ade80}.neg{color:#f87171}.neu{color:#9ca3af}
+        .pos{color:var(--up)}.neg{color:var(--dn)}.neu{color:var(--tx2)}
         table{width:100%;border-collapse:collapse;font-size:12px;margin:6px 0}
-        td{padding:2px 0}td:last-child{text-align:right;font-variant-numeric:tabular-nums}
-        .lv{display:flex;gap:8px;margin:6px 0}.lv div{flex:1;background:#1f2937;border-radius:6px;padding:4px 6px;font-size:12px}
-        .bar{height:6px;background:#374151;border-radius:3px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%;background:#4f8cff}
+        td{padding:3px 0;border-bottom:1px solid rgba(255,255,255,.04)}td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+        .lv{display:flex;gap:6px;margin:6px 0}.lv div{flex:1;min-width:0;background:var(--bg3);border-radius:8px;padding:5px 7px;font-size:11.5px;color:var(--tx2)}.lv b{color:var(--tx);font-size:13px;font-variant-numeric:tabular-nums}
+        .bar{height:6px;background:var(--bg3);border-radius:3px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%;background:var(--ac)}
         .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-        .btns button{flex:1;background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:6px;cursor:pointer;font:inherit;font-size:12px}
-        .btns button:hover{background:#4b5563}
+        .btns button{flex:1;min-height:30px;background:var(--bg3);color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:5px 8px;cursor:pointer;font:inherit;font-size:12px}
+        .btns button:hover{background:#273449}
+        .btns.small button{flex:1 1 auto;min-height:26px;font-size:11px;color:var(--tx2);background:transparent}
+        .btns.small button:hover{color:var(--tx);background:var(--bg3)}
+        button:focus-visible,.chip:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
         .chips{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
-        .chip{background:#1f2937;color:#9ca3af;border:1px solid #374151;border-radius:10px;padding:2px 8px;cursor:pointer;font:inherit;font-size:11px}
+        .chip{background:var(--bg2);color:var(--tx2);border:1px solid var(--line);border-radius:999px;padding:2px 10px;cursor:pointer;font:inherit;font-size:11px}
         .chip.on{background:#1e3a8a;color:#dbeafe;border-color:#3b82f6}
-        .warn.approach{background:#1e3a8a;color:#dbeafe}
-        .why{margin-top:8px;background:#111827;border:1px solid #374151;border-radius:6px;padding:6px 8px}
-        .sec-h{font-weight:600;font-size:12px;color:#e5e7eb;margin-bottom:2px}
-        .why-d{font-size:12px;color:#e5e7eb;margin:6px 0 4px;word-break:normal}
-        .why-h{font-size:11px;font-weight:600;margin:6px 0 2px;text-transform:uppercase;letter-spacing:.03em;color:#9ca3af}
-        .why-r{display:flex;gap:6px;align-items:baseline;font-size:12px;margin:2px 0;word-break:normal}
+        .warn{background:rgba(217,119,6,.14);border:1px solid rgba(217,119,6,.45);color:#fde68a;border-radius:8px;padding:6px 8px;font-size:12px;margin:6px 0}
+        .warn.approach{background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.5);color:#dbeafe}
+        .why{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+        .sec-h{font-weight:650;font-size:12px;color:var(--tx);margin-bottom:2px}
+        .why-d{font-size:12px;color:var(--tx);margin:6px 0 4px;word-break:normal}
+        .why-h{font-size:10.5px;font-weight:600;margin:8px 0 2px;text-transform:uppercase;letter-spacing:.05em;color:var(--tx3)}
+        .why-r{display:flex;gap:6px;align-items:baseline;font-size:12px;margin:3px 0;word-break:normal}
         .why-r b{width:14px;flex:none;text-align:center}
-        .why-r span{flex:1}
-        .why-r i{font-style:normal;color:#9ca3af;font-size:11px;flex:none}
-        .btns .primary{background:#2563eb}.btns .primary:hover{background:#1d4ed8}
-        .warn{background:#78350f;color:#fde68a;border-radius:6px;padding:6px;font-size:12px;margin:6px 0}
-        .disc{color:#6b7280;font-size:10px;margin-top:8px;text-align:center}
-        .size{background:#1f2937;border-radius:6px;padding:6px 8px;margin:6px 0;font-size:12px}
-        .size .qty{font-size:16px;font-weight:700;color:#fff}
+        .why-r span{flex:1;min-width:0}
+        .why-r i{font-style:normal;color:var(--tx3);font-size:11px;flex:none;font-variant-numeric:tabular-nums}
+        .btns .primary{background:#2563eb;border-color:#2563eb}.btns .primary:hover{background:#1d4ed8}
+        .disc{color:var(--tx3);font-size:10px;margin-top:10px;text-align:center}
+        .size{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:8px 0;font-size:12px}
+        .size .qty{font-size:17px;font-weight:750;color:#fff;font-variant-numeric:tabular-nums}
         .ghost{opacity:.55}
-        .warn-t{color:#fbbf24}
-        .paper{background:#0b1220;border:1px solid #374151;border-radius:8px;padding:6px 8px;margin:6px 0}
-        .paper .pnl{font-size:18px;font-weight:700;margin:2px 0}.paper .pnl span{font-size:12px;font-weight:400}
+        .warn-t{color:var(--wn)}
+        .paper{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:6px 0}
+        .paper .pnl{font-size:18px;font-weight:750;margin:2px 0;font-variant-numeric:tabular-nums}.paper .pnl span{font-size:12px;font-weight:400}
         .bar.sltp{background:linear-gradient(90deg,#7f1d1d,#374151 33%,#14532d)}.bar.sltp i{background:#e5e7eb;width:3px}
-        .btns .danger{background:#b91c1c}.btns .danger:hover{background:#991b1b}
-        .pat{font-size:11px;margin:4px 0}
+        .btns .danger{background:#b91c1c;border-color:#b91c1c}.btns .danger:hover{background:#991b1b}
+        .pat{font-size:11.5px;margin:6px 0}
         .paper.picked{border-color:#22c55e;box-shadow:0 0 0 1px #22c55e inset}
-        .quick{margin-top:8px;border-top:1px solid #374151;padding-top:6px}
-        .tools{margin:0 -10px -10px;border-top:1px solid #374151}
-        .tools iframe{display:block;width:100%;height:600px;border:0;background:#111827}
+        .quick{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+        .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;font-size:11.5px;margin:6px 0}
+        .kv div{display:flex;justify-content:space-between;gap:6px;color:var(--tx2);min-width:0}.kv b{color:var(--tx);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+        .tools{margin:12px -12px -12px;border-top:1px solid var(--line)}
+        .tools iframe{display:block;width:100%;height:600px;border:0;background:var(--bg)}
+        @container p (max-width:290px){.vt{font-size:16px}.lc .v{font-size:13.5px}.h .hp{font-size:14px}.step{padding:3px 4px}}
+        @media (max-width:600px){.p{width:calc(100vw - 16px) !important;max-height:75vh}}
+        @media (pointer:coarse){.btns button,.chip{min-height:36px}.h button{width:34px;height:34px}}
       </style>
       <div class="p">
-        <div class="h"><b>Trade Signal Assistant</b><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
+        <div class="h"><div class="ttl"><span class="nm">Trade Signal Assistant</span><span class="st"></span></div><span class="hv"></span><span class="hp"></span><button data-a="min" title="Minimize">–</button><button data-a="close" title="Hide">×</button></div>
         <div class="rz w" data-rz="w" title="Drag to resize · double-click to reset"></div><div class="rz e" data-rz="e" title="Drag to resize · double-click to reset"></div>
         <div class="rz s" data-rz="s" title="Drag to resize · double-click to reset"></div><div class="rz sw" data-rz="sw" title="Drag to resize · double-click to reset"></div>
         <div class="rz se" data-rz="se" title="Drag to resize · double-click to reset"></div>
@@ -684,6 +816,8 @@
 
     // Keep the whole panel on screen: its body scrolls when the content is taller than the space left.
     const fit = () => {
+      // narrow window: the panel spans the width (CSS), so keep it centred unless it was dragged somewhere
+      if (!host.style.left || host.style.left === 'auto') host.style.right = innerWidth <= 600 ? '8px' : '16px';
       const r = host.getBoundingClientRect();
       const free = host.style.top && host.style.top !== 'auto' ? innerHeight - r.top - 8 : innerHeight - 32;
       panel.style.maxHeight = Math.max(120, free) + 'px';
@@ -773,7 +907,7 @@
       });
     }
 
-    ui = { host, body: root.querySelector('.dyn'), panel, tools };
+    ui = { host, body: root.querySelector('.dyn'), panel, tools, nm: root.querySelector('.nm'), st: root.querySelector('.st'), hp: root.querySelector('.hp'), hv: root.querySelector('.hv') };
     render();
     fit();
   }
@@ -782,10 +916,66 @@
     if (ui) ui.host.style.display = 'none';
   }
 
+  // ---------- plan building blocks ----------
+  let headVerdict = null;   // { text, tone } for the header pill, so a minimized panel still shows the call
+  const sgn = (x, d = 2) => (x >= 0 ? '+' : '−') + Math.abs(x).toFixed(d);
+  const awayPct = (v) => (lastPrice && v != null ? `${sgn(((v - lastPrice) / lastPrice) * 100)}%` : '');
+  function meterHtml(score) {
+    if (score == null) return '';
+    const s = Math.max(0, Math.min(100, score));
+    return `<div class="meter" title="score ${score}/100 · CONSIDER ≥ ${scoreRule.consider} · TAKE ≥ ${scoreRule.take}"><i style="width:${s}%"></i><u style="left:${scoreRule.consider}%"></u><u style="left:${scoreRule.take}%"></u></div>`;
+  }
+  // Bias → levels → confirm → entry as four tiles; the step(s) still open are spelled out under them.
+  function stepsHtml(roles) {
+    if (!roles || !roles.length) return '';
+    const cls = (s) => (s === 'ok' ? 'ok' : s === 'wait' ? 'wait' : s === 'fail' ? 'fail' : '');
+    const tiles = roles.map((r) => `<div class="step ${cls(r.status)}" title="${esc(r.label)} ${esc(r.name)}: ${esc(r.detail)}"><b>${esc(r.name)}</b>${esc(r.label)}</div>`).join('');
+    let open = roles.filter((r) => r.status === 'wait' || r.status === 'fail');
+    if (!open.length) open = roles.filter((r) => r.status !== 'ok').slice(0, 1);
+    const lines = open.map((r) => `<div class="sub step-d"><b class="${r.status === 'fail' ? 'neg' : r.status === 'wait' ? 'warn-t' : ''}">${esc(r.name)} ${esc(r.label)}:</b> ${esc(r.detail)}</div>`).join('');
+    return `<div class="steps">${tiles}</div>${lines}`;
+  }
+  function targetsOf(p) {
+    return p.tp1 != null && p.tp2 != null && p.tp2 !== p.tp1 ? [['TP1', p.tp1], ['TP2', p.tp2]] : [['Target', p.target ?? p.tp1]];
+  }
+  // Entry / stop / targets with their distance from the live price and in R.
+  function levelsHtml(p) {
+    const d = p.direction === 'LONG' ? 1 : -1;
+    const risk = Math.abs(p.entry - p.stop);
+    const rOf = (v) => (risk ? ((v - p.entry) * d) / risk : 0);
+    const cell = (k, v, cls, sub) => `<div class="lc ${cls}"><div class="k">${k}</div><div class="v">${fmt(v)}</div><div class="d">${sub || '&nbsp;'}</div></div>`;
+    const tps = targetsOf(p);
+    const cells = [
+      cell(`Entry · ${d > 0 ? 'buy' : 'sell'}`, p.entry, 'en', awayPct(p.entry) && `${awayPct(p.entry)} from now`),
+      cell('Stop-loss', p.stop, 'sl', `−1R${awayPct(p.stop) ? ' · ' + awayPct(p.stop) : ''}`),
+      ...tps.map(([k, v]) => cell(k, v, 'tp', v != null ? `${sgn(rOf(v), 1)}R${awayPct(v) ? ' · ' + awayPct(v) : ''}` : '')),
+    ];
+    if (tps.length === 1) cells.push(`<div class="lc"><div class="k">Reward : risk</div><div class="v">${p.rr != null ? p.rr.toFixed(2) : '–'}</div><div class="d">confluence ${p.score ?? '–'}/100</div></div>`);
+    return `<div class="lvg">${cells.join('')}</div>${railHtml(p)}`;
+  }
+  // Where price sits between the stop and the targets, measured in R from the entry (same layout long or short).
+  function railHtml(p) {
+    if (!p || !p.direction || p.entry == null || p.stop == null) return '';
+    const d = p.direction === 'LONG' ? 1 : -1;
+    const risk = Math.abs(p.entry - p.stop);
+    if (!risk) return '';
+    const rOf = (v) => ((v - p.entry) * d) / risk;
+    const marks = [['SL', -1, 'sl'], ['Entry', 0, 'en'], ...targetsOf(p).filter(([, v]) => v != null).map(([k, v]) => [k === 'Target' ? 'TP' : k, rOf(v), 'tp'])];
+    const pr = lastPrice != null ? rOf(lastPrice) : null;
+    const top = Math.max(...marks.map((m) => m[1]));
+    const lo = Math.min(-1, pr ?? 0) - 0.15, hi = Math.max(top, pr ?? 0) + 0.15;
+    const x = (r) => (((r - lo) / (hi - lo)) * 100).toFixed(2);
+    return `<div class="rail rl" title="Price between the stop and the targets, in R from the entry">
+      <div class="tr"><i class="rd" style="left:${x(-1)}%;width:${x(0) - x(-1)}%"></i><i class="gr" style="left:${x(0)}%;width:${x(top) - x(0)}%"></i></div>
+      ${marks.map(([k, r, c]) => `<span class="mk ${c}" style="left:${x(r)}%">${k}</span>`).join('')}
+      ${pr != null ? `<span class="now" style="left:${x(pr)}%" title="now ${fmt(lastPrice)} (${sgn(pr)}R)"></span>` : ''}</div>`;
+  }
+
   function planHtml() {
     const extras = `<div class="sub">Volume: ${site.volSelector ? (lastVol != null ? fmt(lastVol) : 'not readable') : 'not connected'} ·
       Order book: ${site.bidsSelector ? (lastBook && lastBook.levels ? `${lastBook.levels} levels, imbalance ${(Math.round(lastBook.imbalance * 100) || 0) > 0 ? '+' : ''}${Math.round(lastBook.imbalance * 100) || 0}%` : 'not readable') : 'not connected'}</div>`;
     const p = lastPlan;
+    headVerdict = null;
     if (!p) return (backend.ok ? '<div class="sub">Trade plan: waiting for the next candle…</div>' : authNeeded
       ? '<div class="warn">The backend needs a sign-in: sign in further down this panel to get the trade plan and its reasons.</div>'
       : '<div class="warn">Start the backend for the trade plan (entry, stop, target, size) and its reasons.</div>') + extras;
@@ -793,7 +983,7 @@
     const live = p.verdict === 'TAKE' || p.verdict === 'CONSIDER';
     const forming = lock.status === 'confirming';
     const exitNow = lock.status === 'exit' || lock.status === 'invalidated';
-    const col = exitNow ? '#dc2626' : live ? (p.direction === 'LONG' ? '#0f9d58' : '#b31412') : forming ? '#b45309' : '#4b5563';
+    const tone = exitNow ? 't-exit' : live || lock.status === 'active' ? (p.direction === 'LONG' ? 't-long' : 't-short') : forming ? 't-wait' : 't-none';
     const tf = p.planSec ? (p.planSec >= 3600 ? p.planSec / 3600 + 'h' : p.planSec / 60 + 'm') : '';
     const title = exitNow ? `EXIT ${lock.direction || ''} NOW` : forming ? `FORMING ${lock.have}/${lock.need} · ${p.direction}` : `${p.verdict}${p.direction && live ? ' · ' + p.direction : ''}`;
     const status = lock.status === 'active'
@@ -802,7 +992,7 @@
       : lock.status === 'stopped-valid' ? `<div class="sub warn-t" style="word-break:normal"><b>Stopped, but still valid.</b> ${esc(lock.reason || '')}</div>`
       : lock.status === 'hunted' ? `<div class="sub warn-t" style="word-break:normal">${esc(lock.reason || '')}</div>`
       : ['stopped', 'target', 'closed', 'invalidated', 'expired', 'exit'].includes(lock.status) ? `<div class="sub ${exitNow ? 'neg' : ''}">${exitNow ? 'Get out: ' : 'Last setup ended: '}${esc(lock.reason || lock.status)}</div>` : '';
-    const ladder = (p.roles || []).map((r) => `<div class="sub rung"><b class="${r.status === 'ok' ? 'pos' : r.status === 'fail' ? 'neg' : r.status === 'wait' ? 'warn-t' : ''}">${r.status === 'ok' ? '✓' : r.status === 'wait' ? '…' : r.status === 'fail' ? '✗' : '○'}</b> ${esc(r.label)} ${esc(r.name)}: ${esc(r.detail)}</div>`).join('');
+    const ladder = stepsHtml(p.roles);
     const xr = p.exitRules;
     const exits = xr && p.direction && (live || lock.status === 'active')
       ? `<div class="sub" style="word-break:normal">1m exits: ${xr.invalidation != null ? `close ${p.direction === 'LONG' ? 'below' : 'above'} <b>${fmt(xr.invalidation)}</b> · ` : ''}crash candle ≥ ${fmt(2.5 * xr.atrEntry)} against · opposite 5m CHoCH</div>` : '';
@@ -813,8 +1003,8 @@
     const poi = p.poi;
     const lv = showLv
       ? `${preview ? `<div class="sub warn-t" style="margin-top:6px">Not a trade yet (${esc(p.verdict || 'WAIT')}): the levels below apply only if the setup confirms.</div>` : ''}
-         <div class="lv ${forming || preview ? 'ghost' : ''}"><div>Entry (${p.direction === 'LONG' ? 'buy' : 'sell'})<br><b>${fmt(p.entry)}</b></div><div>Stop-loss<br><b class="neg">${fmt(p.stop)}</b></div><div>Target<br><b class="pos">${fmt(p.target ?? p.tp1)}</b></div></div>
-         <div class="sub">R:R ${p.rr != null ? p.rr.toFixed(2) : '–'} · confluence ${p.score}/100${p.tp2 != null && p.tp1 != null ? ` · TP1 ${fmt(p.tp1)} · TP2 ${fmt(p.tp2)}` : ''}${p.limitEntry != null ? ` · limit idea ${fmt(p.limitEntry)}` : ''}</div>
+         <div class="${forming || preview ? 'ghost' : ''}">${levelsHtml(p)}</div>
+         ${p.limitEntry != null ? `<div class="sub">Limit-order idea: ${fmt(p.limitEntry)}</div>` : ''}
          ${p.intraday && p.intraday.todayLimit != null ? `<div class="sub ${p.intraday.beyondToday ? 'warn-t' : ''}">Intraday: exit by ${esc(p.intraday.exitAt)} · today's realistic limit ≈ <b>${fmt(p.intraday.todayLimit)}</b>${p.intraday.beyondToday === 'tp1' ? ` · TP1 is beyond it: TP1 ${fmt(p.tp1)} / TP2 ${fmt(p.tp2)} need an overnight hold (your call, gap risk)` : p.intraday.beyondToday === 'tp2' ? ` · TP2 ${fmt(p.tp2)} is beyond it (overnight only)` : ''}</div>` : ''}`
       : poi && poi.lo != null
         ? `<div class="size">Watching <b>${esc(poi.kind)}</b> ${fmt(poi.lo)} – ${fmt(poi.hi)}${p.direction ? ` for a <b>${p.direction === 'LONG' ? 'buy' : 'sell'}</b>` : ''}. Entry, stop-loss and lot size appear when price gets there.</div>`
@@ -822,13 +1012,19 @@
           ? `<div class="size">No entry, stop-loss or lot size yet: the engine first needs about 5 days of candles on this market (30 closed 4H candles), and it only has what this page has sent so far.${histHtml()}</div>`
           : `<div class="size">No entry, stop-loss or lot size yet: the engine has no setup with levels right now${
             (p.checks || []).length || (p.blockers || []).length || (p.roles || []).length ? ' (reasons below)' : ''}.</div>`;
-    const head = p.engine === 'topdown' ? 'Trade plan · top-down SMC/ICT (bias → levels → confirm → entry)' : `Trade plan${tf ? ` · ${tf} closed candles` : ''} (multi-timeframe SMC/ICT)`;
-    return `<div class="sub" style="margin-top:4px">${head}</div>
-      <div class="sig" style="background:${col};font-size:16px">${esc(title)}</div>
-      ${status}
-      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(p.headline || '')}</div>${ladder}${patHtml(p)}${lv}${exits}${showLv ? sizeHtml() : ''}
+    const head = p.engine === 'topdown' ? 'Trade plan · top-down SMC/ICT' : `Trade plan${tf ? ` · ${tf} closed candles` : ''}`;
+    const scored = !(p.verdict === 'WAIT' || (p.stage && p.stage !== 'ready'));
+    const meta = [showLv && p.rr != null ? `R:R ${p.rr.toFixed(2)}` : '', scored && p.score != null ? `score ${p.score}` : ''].filter(Boolean).join(' · ');
+    headVerdict = { text: exitNow ? 'EXIT' : forming ? 'FORMING' : live ? `${p.verdict === 'TAKE' ? 'TAKE' : 'CONSIDER'} ${p.direction === 'LONG' ? '▲' : '▼'}` : lock.status === 'active' ? `IN ${p.direction === 'LONG' ? '▲' : '▼'}` : p.verdict || '', tone };
+    return `<div class="sec">${head}</div>
+      <div class="card vcard ${tone}">
+        <div class="vrow"><span class="vt">${esc(title)}</span><span class="vm">${meta}</span></div>
+        ${scored ? meterHtml(p.score) : ''}${status}
+        ${p.headline ? `<div class="vh">${esc(p.headline)}</div>` : ''}
+      </div>
+      ${ladder}${patHtml(p)}${lv}${exits}${showLv ? sizeHtml() : ''}
       ${whyHtml(p)}
-      <div class="sub">Took a trade? Enter it in the <b>Trade terminal</b> further down this panel to track it with live P&amp;L.</div>
+      <div class="sub" style="margin-top:8px">Took a trade? Enter it in the <b>Trade terminal</b> further down this panel to track it with live P&amp;L.</div>
       ${lastRejected ? `<div class="sub warn-t">Ignored ${lastRejected} bad price reading(s) from the page.</div>` : ''}${extras}`;
   }
 
@@ -1079,7 +1275,8 @@
     const b = a.indexBias || {}, m = a.menu || { buy: [], sell: [], notes: [] }, f = a.flow || {};
     const pick = m.pick || {};
     const long = b.plan && b.plan.direction === 'LONG';
-    const col = a.verdict === 'TRADE' || a.verdict === 'HOLD' ? (long ? '#0f9d58' : '#b31412') : a.verdict === 'SELL (walled)' ? '#b45309' : a.verdict === 'WAIT' ? '#b45309' : '#4b5563';
+    const tone = a.verdict === 'TRADE' || a.verdict === 'HOLD' ? (long ? 't-long' : 't-short') : a.verdict === 'SELL (walled)' || a.verdict === 'WAIT' ? 't-wait' : 't-none';
+    headVerdict = { text: `${a.symbol} ${a.verdict}${(a.verdict === 'TRADE' || a.verdict === 'HOLD') && b.plan ? (long ? ' ▲' : ' ▼') : ''}`, tone };
     const lk = b.lock || {}, es = b.entrySetup || {}, rg = es.range;
     const kindTxt = { sweep: 'range sweep', breakout: 'breakout retest', market: 'market entry' };
     const lockHtml = ['new', 'active'].includes(lk.status)
@@ -1114,11 +1311,15 @@
       .map((l) => `<span class="${l.price > b.spot ? 'neg' : 'pos'}">${esc(l.name)} ${idx(l.price)}</span>`).join(' · ');
     const pageNote = lastPrice != null && b.spot && Math.abs(lastPrice - b.spot) / b.spot > 0.004 && !sh
       ? `<div class="sub warn-t">The page shows ${fmt(lastPrice)} but ${esc(a.symbol)} is at ${fmt(b.spot)}: is this chart ${esc(a.symbol)}? Pick another index above if not.</div>` : '';
-    return `<div class="sub" style="margin-top:4px">India options · ${esc(a.symbol)} · ${esc(a.expiry.date)} (${a.expiry.dte.toFixed(1)}d${a.expiry.weekly ? ', weekly' : ', monthly'}) · lot ${a.lotSize}${sh ? ` · page = futures (+${fmt(sh)})` : ''}</div>
+    return `<div class="sec">India options · ${esc(a.symbol)}</div>
+      <div class="sub">Expiry ${esc(a.expiry.date)} (${a.expiry.dte.toFixed(1)}d${a.expiry.weekly ? ', weekly' : ', monthly'}) · lot ${a.lotSize}${sh ? ` · page = futures (+${fmt(sh)})` : ''}</div>
       ${chips}
-      <div class="sig" style="background:${col};font-size:16px">${esc(a.verdict)}${m.preview ? ' · preview' : ''}</div>
-      <div class="sub" style="color:#d1d5db;word-break:normal">${esc(a.headline)}</div>
-      ${lockHtml}${setupHtml}${filterHtml(a.filter)}
+      <div class="card vcard ${tone}">
+        <div class="vrow"><span class="vt">${esc(a.verdict)}${m.preview ? ' · preview' : ''}</span><span class="vm">bias ${esc(b.bias || '–')} ${b.score > 0 ? '+' : ''}${b.score ?? ''}</span></div>
+        ${a.headline ? `<div class="vh">${esc(a.headline)}</div>` : ''}
+        ${lockHtml}
+      </div>
+      ${setupHtml}${filterHtml(a.filter)}
       ${(b.gates || []).filter((g) => !(a.headline || '').includes(g)).map((g) => `<div class="sub warn-t">▲ ${esc(g)}</div>`).join('')}
       <div class="sub">Index bias <b class="${b.bias === 'BULLISH' ? 'pos' : b.bias === 'BEARISH' ? 'neg' : ''}">${esc(b.bias || '–')} ${b.score > 0 ? '+' : ''}${b.score ?? ''}</b> ·
         OI flow ${esc(f.ok && !f.warming ? f.bias : 'warming up')}${f.walled && f.walled.walled ? ` · <b class="warn-t">WALLED ${fmt(f.walled.support + sh)}–${fmt(f.walled.resistance + sh)}</b>` : ''}</div>
@@ -1136,15 +1337,28 @@
 
   function renderLive() {
     if (!ui) return;
-    const el = ui.body.querySelector('.price');
-    if (el) el.textContent = fmt(lastPrice);
+    if (site && lastPrice != null) ui.hp.textContent = fmt(lastPrice);
+    const rl = ui.body.querySelector('.rl');
+    if (rl && lastPlan) rl.outerHTML = railHtml(lastPlan) || '<div class="rl"></div>';
     checkApproach();
     renderPaper();
+  }
+
+  // Header: page, dashboard link status, live price and the current call (all still visible when minimized).
+  function renderHead() {
+    ui.nm.textContent = site ? pageLabel() : 'Trade Signal Assistant';
+    ui.nm.title = ui.nm.textContent;
+    ui.st.innerHTML = !site ? 'Not watching this page' : backend.ok === null ? '<i class="dot"></i>connecting…'
+      : backend.ok ? '<i class="dot ok"></i>synced with dashboard' : authNeeded ? '<i class="dot bad"></i>sign in needed' : '<i class="dot bad"></i>backend offline';
+    ui.hp.textContent = site && lastPrice != null ? fmt(lastPrice) : '';
+    ui.hv.textContent = headVerdict && headVerdict.text ? headVerdict.text : '';
+    ui.hv.className = 'hv ' + (headVerdict ? headVerdict.tone : '');
   }
 
   function render() {
     if (!ui) return;
     const b = ui.body;
+    renderHead();
     ui.tools.hidden = !!picking;
     if (picking) {
       b.innerHTML = `<p>${PICK[picking.target].hint}</p>
@@ -1153,6 +1367,8 @@
       return;
     }
     if (!site) {
+      headVerdict = null;
+      renderHead();
       b.innerHTML = `<p>This page isn't being watched yet.</p>
         <p class="sub">Works on any platform: click the price shown on the page, and signals are computed from it locally.</p>
         <div class="btns"><button class="primary" data-a="pick">Pick price element</button></div>
@@ -1168,21 +1384,17 @@
       .join('');
     const candleLbl = settings.candleSec >= 60 ? `${settings.candleSec / 60}m` : `${settings.candleSec}s`;
 
+    const main = indiaSym ? indiaHtml() + `<div class="quick"><div class="sec-h">Generic chart plan (crypto / forex engine)</div>${planHtml()}</div>` : planHtml();
     b.innerHTML = `
-      <div class="sub">${esc(pageLabel())}</div>
-      <div class="sub">Dashboard: ${
-        backend.ok === null ? 'connecting…' : backend.ok ? '<span class="pos">● synced</span>' : authNeeded ? '<span class="neg">● sign in needed</span>: sign in further down this panel' : '<span class="neg">● offline</span> (start the backend to keep history)'
-      }</div>
-      <div class="price">${fmt(lastPrice)}</div>
       ${approachHtml()}
       <div class="paperbox">${paperHtml()}</div>
       ${statusMsg ? `<div class="warn">${esc(statusMsg)}</div>` : ''}
       ${notice ? `<div class="warn">${esc(notice)}</div>` : ''}
-      ${indiaSym ? indiaHtml() + `<div class="quick"><div class="sec-h">Generic chart plan (crypto / forex engine)</div>${planHtml()}</div>` : planHtml()}
+      ${main}
       ${indiaSym ? '' : `<div class="chips"><button class="chip" data-a="imode" data-m="${detectGuess()}">India options mode</button></div>`}
       <div class="quick"><div class="sec-h">Indicator snapshot: <b style="color:${color}">${r.action === 'WAIT' ? 'collecting' : esc(r.action)}</b>
         <span class="sub">(${candleLbl}, changes every candle; not a trade signal)</span></div>
-      <div class="sc">score ${r.score > 0 ? '+' : ''}${r.score} · ${candleLbl} candles · ${r.have} collected</div>
+      <div class="sub">score ${r.score > 0 ? '+' : ''}${r.score} · ${candleLbl} candles · ${r.have} collected</div>
       ${
         !r.ready
           ? `<div class="bar"><i style="width:${pct}%"></i></div><div class="sub">Warming up: ${r.have}/${r.need} candles${
@@ -1191,23 +1403,22 @@
           : ''
       }
       ${reasons ? `<ul>${reasons}</ul>` : ''}
-      <table>
-        <tr><td>EMA ${settings.emaFast} / ${settings.emaSlow}</td><td>${fmt(I.emaFast)} / ${fmt(I.emaSlow)}</td></tr>
-        <tr><td>RSI ${settings.rsiPeriod}</td><td>${I.rsi != null ? I.rsi.toFixed(1) : '–'}</td></tr>
-        <tr><td>MACD hist</td><td>${fmt(I.macdHist)}</td></tr>
-        <tr><td>Bollinger</td><td>${fmt(I.bbLower)} – ${fmt(I.bbUpper)}</td></tr>
-        <tr><td>ATR 14</td><td>${fmt(I.atr)}</td></tr>
-      </table></div>
-      <div class="btns">
+      <div class="kv">
+        <div>EMA ${settings.emaFast}<b>${fmt(I.emaFast)}</b></div><div>EMA ${settings.emaSlow}<b>${fmt(I.emaSlow)}</b></div>
+        <div>RSI ${settings.rsiPeriod}<b>${I.rsi != null ? I.rsi.toFixed(1) : '–'}</b></div><div>MACD hist<b>${fmt(I.macdHist)}</b></div>
+        <div>BB low<b>${fmt(I.bbLower)}</b></div><div>BB high<b>${fmt(I.bbUpper)}</b></div>
+        <div>ATR 14<b>${fmt(I.atr)}</b></div>
+      </div></div>
+      <div class="sec">This page</div>
+      <div class="btns small">
         <button data-a="pick">Re-pick price</button>
         <button data-a="pickvol">${site.volSelector ? 'Re-pick' : 'Add'} volume</button>
         <button data-a="pickbook">${site.bidsSelector ? 'Re-pick' : 'Add'} order book</button>
-      </div>
-      <div class="btns">
         <button data-a="reset">Clear history</button>
         <button data-a="forget">Stop watching</button>
       </div>
       <div class="disc">Suggestions only, not financial advice. This extension never places trades.</div>`;
+    renderHead();   // again: the plan above just set the header's verdict pill
   }
 
   // ---------- messages & settings ----------
